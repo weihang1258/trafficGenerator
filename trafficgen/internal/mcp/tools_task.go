@@ -124,7 +124,7 @@ func (s *Server) registerTaskTools() {
 	mcp.AddTool(s.mcpServer,
 		&mcp.Tool{
 			Name:         "flowb_manage_tasks",
-			Description:  "Manage traffic tasks: create/create_batch/list/get/start/stop/delete/history. Use the 'action' field to select the operation. Task responses carry the pcap artifact reference: download_url plus download_howto (HTTP) or output_config.pcap_path (stdio), and pcap_asset_id once auto-registered.",
+			Description:  "Manage traffic tasks: create/create_batch/list/get/start/stop/delete/history. Use the 'action' field to select the operation. create_batch starts running IMMEDIATELY on creation (status=running, no separate start needed — calling action=start afterwards errors on an already-running task). Single create stays pending until you start it. Task responses carry the pcap artifact reference: download_url plus download_howto (HTTP) or output_config.pcap_path (stdio), and pcap_asset_id once auto-registered.",
 			OutputSchema: manageOutputSchema(),
 		},
 		s.handleManageTasks,
