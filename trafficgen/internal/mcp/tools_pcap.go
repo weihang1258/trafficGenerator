@@ -67,6 +67,23 @@ func (s *Server) registerPcapTools() {
 	)
 }
 
+// validateFlowScopedInput rejects flow-scoped actions without a flow_id, and
+// the message names both ways forward: the packer-side error alone ("flow_id is
+// required") told clients nothing about how to get one (客户端复测问题 ②).
+func validateFlowScopedInput(in managePcapsInput) error {
+	switch in.Action {
+	case "get_flow", "list_packets", "get_stream", "get_body":
+		if in.FlowID == "" {
+			return &jsonrpc.Error{
+				Code: jsonrpc.CodeInvalidParams,
+				Message: "flow_id is required for action " + in.Action +
+					" — call list_flows with this asset id first to get a flow id, or use list_packets_by_asset with the same id to get every packet without picking a flow",
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Server) handleManagePcaps(ctx context.Context, req *mcp.CallToolRequest, in managePcapsInput) (*mcp.CallToolResult, managePcapsOutput, error) {
 	start := time.Now()
 	// ID pre-validation: actions other than import/list require an asset ID.
@@ -92,15 +109,9 @@ func (s *Server) handleManagePcaps(ctx context.Context, req *mcp.CallToolRequest
 		}
 	}
 	// FlowID pre-validation for flow-scoped actions.
-	switch in.Action {
-	case "get_flow", "list_packets", "get_stream", "get_body":
-		if in.FlowID == "" {
-			s.auditLog(req, "flowb_manage_pcaps", 0, "error", "missing flow_id for action="+in.Action)
-			return nil, managePcapsOutput{}, &jsonrpc.Error{
-				Code:    jsonrpc.CodeInvalidParams,
-				Message: "flow_id is required for action " + in.Action,
-			}
-		}
+	if err := validateFlowScopedInput(in); err != nil {
+		s.auditLog(req, "flowb_manage_pcaps", 0, "error", "missing flow_id for action="+in.Action)
+		return nil, managePcapsOutput{}, err
 	}
 	// PacketID pre-validation for packet-scoped actions.
 	switch in.Action {

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/trafficgen/trafficgen/internal/core"
+	"github.com/trafficgen/trafficgen/internal/core/layers"
 )
 
 // TestMCPSurfaceProtocolCountAgreement（客户端审查 2026-10-13 问题3 后续）：
@@ -123,5 +124,54 @@ func TestClientFacingDescriptionsCoverKnownTraps(t *testing.T) {
 	// 问题 7：VLAN 不参与分桶。
 	if !strings.Contains(pcapToolDescription, "do NOT split flows") {
 		t.Errorf("pcap 描述没说明 VLAN 不参与 flow 分桶（客户端问题 7）")
+	}
+}
+
+// query_layers(action=schema) 的字段说明：registry 里 1554 个字段只写了 69 条
+// Description，客户端复测直接看到 eth/vlan/sctp 的字段说明是空串（问题 ③⑥）。
+// 短期用 layerFieldNotes 覆盖最常踩坑的几个字段，这里锁住它们不许退回空串。
+func TestLayerSchemaFieldsCarryNotes(t *testing.T) {
+	reg := layers.DefaultRegistry()
+	want := map[string][]string{
+		"eth":  {"src_mac", "dst_mac"},
+		"vlan": {"id", "priority"},
+		"sctp": {"handshake", "abort", "chunks"},
+	}
+	for layer, fields := range want {
+		s, ok := reg.Get(layer)
+		if !ok {
+			t.Fatalf("layer %q not registered", layer)
+		}
+		v := buildLayerSchemaView(s)
+		for _, f := range fields {
+			if strings.TrimSpace(v.Fields[f].Description) == "" {
+				t.Errorf("%s.%s 的 description 是空的（客户端复测问题 ③⑥）", layer, f)
+			}
+		}
+	}
+	// 补充表不得覆盖 registry 自己写的说明。
+	if s, ok := reg.Get("tcp"); ok {
+		v := buildLayerSchemaView(s)
+		for name, f := range s.Fields {
+			if f.Description != "" && v.Fields[name].Description != f.Description {
+				t.Errorf("tcp.%s 的 registry 说明被补充表覆盖了", name)
+			}
+		}
+	}
+}
+
+// 问题 ②：只给 asset_id 调 list_packets 时，报错必须告诉调用方两条出路，
+// 而不是干巴巴一句 flow_id is required。
+func TestListPacketsErrorNamesAlternatives(t *testing.T) {
+
+	err := validateFlowScopedInput(managePcapsInput{Action: "list_packets", ID: "a"})
+	if err == nil {
+		t.Fatal("缺少 flow_id 必须报错")
+	}
+	msg := err.Error()
+	for _, want := range []string{"list_flows", "list_packets_by_asset"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("报错没给出出路 %q: %s", want, msg)
+		}
 	}
 }
