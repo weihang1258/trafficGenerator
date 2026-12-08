@@ -10,8 +10,12 @@
 # 环境变量（都有默认值，按需覆盖）：
 #   DEV_CWD     服务工作目录（数据库/日志的相对根）  默认 /tmp/tg-sv-p5
 #   DEV_BIN     部署目标路径                        默认 /home/weihang/bin/tg-server
-#   DEV_CONFIG  启动配置                            默认 $DEV_CWD/configs/config.yaml
+#   DEV_CONFIG  启动配置                            默认 /home/weihang/tg-dev-config.yaml
 #   DEV_OWNER   数据文件归属（进程以 root 跑）        默认当前用户
+#
+# 配置默认放在家目录而不是 $DEV_CWD 下：$DEV_CWD 是 /tmp（tmpfs），重启
+# 或清理后配置就没了——2026-12-08 正是这样丢了一次。tmpfs 只放数据库、
+# pcap、日志这类可再生成的大文件。
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,7 +23,7 @@ cd "$REPO_ROOT"
 
 DEV_CWD="${DEV_CWD:-/tmp/tg-sv-p5}"
 DEV_BIN="${DEV_BIN:-/home/weihang/bin/tg-server}"
-DEV_CONFIG="${DEV_CONFIG:-$DEV_CWD/configs/config.yaml}"
+DEV_CONFIG="${DEV_CONFIG:-/home/weihang/tg-dev-config.yaml}"
 DEV_OWNER="${DEV_OWNER:-$(id -un)}"
 BUILD_ONLY=0
 [ "${1:-}" = "--build-only" ] && BUILD_ONLY=1
@@ -43,7 +47,10 @@ fi
 # 开发版历史上漂移正是这么来的。
 if [ ! -f "$DEV_CONFIG" ]; then
   echo "ERROR: 配置文件不存在：$DEV_CONFIG" >&2
-  echo "      先用 configs/config.dev.yaml 生成一份，或设置 DEV_CONFIG 指向已有配置。" >&2
+  echo "      用 configs/config.dev.yaml 生成一份（改 port=8080、MCP listen=0.0.0.0:8081）：" >&2
+  echo "        sed -e 's|^  port: 0 #.*|  port: 8080|' -e 's|      listen: \"127.0.0.1:8081\"|      listen: \"0.0.0.0:8081\"|' \\" >&2
+  echo "            configs/config.dev.yaml > /home/weihang/tg-dev-config.yaml" >&2
+  echo "      或设置 DEV_CONFIG 指向已有配置。" >&2
   exit 1
 fi
 
