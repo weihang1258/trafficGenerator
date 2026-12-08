@@ -2821,6 +2821,7 @@ func buildDefaultRegistry() {
 	// 0 过 V9（无分叉缺省）、负值/1-15 被拒（Validate 下界 16 同口径）。
 	r.Register(LayerSchema{Name: "sctp", Category: CategoryTerminal, DependsOn: []string{"ip"},
 		Fields: map[string]FieldSchema{
+			"handshake":        {Type: "bool", Default: true}, // false = 跳过 4 次关联握手，直接从 DATA 开始
 			"verification_tag": {Type: "uint32", Min: 0, Max: 4294967295},
 			"initiate_tag":     {Type: "uint32", Min: 0, Max: 4294967295},
 			"chunks":           {Type: "list"},   // 记录 7 键：tsn/sid/ssn/ppid/data（双形 string/字节数组）/direction/file_source

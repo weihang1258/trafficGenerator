@@ -121,8 +121,8 @@ func (s *Server) registerLayerTools() {
 		&mcp.Tool{
 			Name: "flowb_query_layers",
 			Description: "Query the layer-chain layer registry + verified examples. " +
-				"action=schema (default): list every layer with category, dependencies, and configurable fields with defaults; pass 'layer' for one layer's full field table. " +
-				"action=examples: verified per-protocol layer-chain configs (from the tested case corpus) — pass 'protocol' (e.g. modbus) to get copy-paste-ready configs; ALWAYS fetch examples for the target protocol before composing a new task config. " +
+				"action=schema (default): list every layer with category, dependencies, and configurable fields with defaults; pass 'layer' for one layer's full field table. schema tells you what fields EXIST and their types/ranges/depends_on, but it carries no example values and no cross-field mutual-exclusion rules. " +
+				"action=examples: verified per-protocol layer-chain configs (from the tested case corpus) — pass 'protocol' (e.g. modbus) to get copy-paste-ready configs; ALWAYS fetch examples for the target protocol before composing a new task config. The two actions are complementary, in this order: examples to copy a working shape, then schema to look up a field's type/range/default or a layer's depends_on/optional_on. " +
 				"Live view of the same registry dumped to schemas/v1/generated/layers.generated.json." + autoExportNote,
 			OutputSchema: manageOutputSchema(),
 		},

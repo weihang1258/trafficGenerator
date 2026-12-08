@@ -448,6 +448,11 @@ func (p *ChainPlanner) ValidateSpec(spec core.FlowSpec) (core.FlowSpec, error) {
 	// 层值赢 flat（spec.VLAN 已由 mapToFlowSpec 从顶层 vlan_id 填）：补全链
 	// 首个 vlan 层显式值覆盖；缺席不动（flat legacy 语义保留）。出现即打
 	// tag（含 id=0：OptionalOn 已保证不写层即无 tag，写了就是显式意图）。
+	// QinQ: a second (or third…) vlan layer stacks another tag. Order along
+	// the chain is outermost first, which is also wire order (S-Tag next to
+	// the Ethernet header). Only the first two layers are representable
+	// (802.1Q + 802.1ad); a third is rejected by validateChain.
+	vlanSeen := 0
 	for _, l := range chain {
 		if l.Name != "vlan" {
 			continue
@@ -460,15 +465,25 @@ func (p *ChainPlanner) ValidateSpec(spec core.FlowSpec) (core.FlowSpec, error) {
 		// 即用户没写，不误触发。
 		rawID, hasID := l.Config["id"]
 		if !hasID || rawID == nil {
-			break
+			continue
 		}
+		// id 按"存在即启用"处理（含 0，显式 vlan id 0 是合法标签）；
+		// 无法解析的 id 视为未启用，与原首层行为一致。
 		id, idOK := configUint16(rawID)
 		if !idOK {
-			break
+			continue
 		}
+		// priority 缺省 0：schema 默认值不进用户层 Config，不能让 builder 的
+		// 位掩码把 EtherType 的低位当成 priority 写进 tag。
 		prio, _ := configUint8(l.Config["priority"])
-		spec.VLAN = &core.VLAN{ID: id, Priority: prio}
-		break
+		tag := &core.VLAN{ID: id, Priority: prio}
+		switch vlanSeen {
+		case 0:
+			spec.VLAN = tag
+		case 1:
+			spec.VLAN.Inner = tag
+		}
+		vlanSeen++
 	}
 	// 链上 ip 层 hop_by_hop → spec.HopByHop（D-SRV6-1 通用路径）：扁平键
 	// 判死后 HBH 的住处是 ip 层（vlan 先例）；消费点 spec.HopByHop 既有
@@ -1364,6 +1379,21 @@ func (p *ChainPlanner) Plan(ctx context.Context, spec core.FlowSpec) (<-chan cor
 	if err != nil {
 		return nil, err
 	}
+	// MAC 兜底：flat 配置缺省 dst_mac/src_mac 由 MapToFlowSpec 填
+	// DefaultDstMAC/DefaultSrcMAC，层链路径在此补同款，两条路径一致。
+	// 只在链上有 eth 层时补——没有 eth 的 L2 承载协议（ARP/DHCP/SSDP/ISIS…）
+	// 自行推导帧 MAC，补默认会把推导值顶掉。显式写的 eth MAC 在链转 spec
+	// 阶段已落进 spec（见 p.chainMACs），这里只填空值；组播目标仍由
+	// multicastDstMAC 优先推导。判 eth 用调 Plan 时的链：补全链在这里不可靠
+	// （ip 层内置默认链也不带 eth，判据天然一致）。
+	if hasLayer(p.chain, "eth") {
+		if spec.DstMAC == "" {
+			spec.DstMAC = core.DefaultDstMAC
+		}
+		if spec.SrcMAC == "" {
+			spec.SrcMAC = core.DefaultSrcMAC
+		}
+	}
 	// 同步实例化生成器并校验事件接线（review 波 3 修复）：drive 运行在
 	// goroutine 内，其错误被 Plan 的 goroutine 静默吞掉（表现为空流 + nil
 	// err）。结构性错误——生成器不可实例化、终结层事件流配了非 tcp/udp
@@ -1447,7 +1477,9 @@ func (p *ChainPlanner) Plan(ctx context.Context, spec core.FlowSpec) (<-chan cor
 				Emit: func(pkt core.PacketConfig) error {
 					// 方向交换由生成器完成（down 帧 L3/L4 已按发送方翻转）；
 					// 这里只补 MAC/EtherType/TTL/时间戳，不再交换 IP。
-					if pkt.L2.SrcMAC == "" {
+					// MAC 也由生成器换向（srv6 down 已 src=原 dst）——只看
+					// DstMAC 是否为空判，不能用 SrcMAC：生成器可能只给了源。
+					if pkt.L2.DstMAC == "" {
 						l2 := l2For(pkt.Direction, spec)
 						pkt.L2.SrcMAC = l2.SrcMAC
 						pkt.L2.DstMAC = l2.DstMAC

@@ -107,10 +107,13 @@ func TestSRV6Chain_LayerTranslateAndPayloadBytes(t *testing.T) {
 // 红例5【D-SRV6-1 §3/决策】：direction=down 不双换。legacy Plan 内部已完成
 // MAC/IP/端口/List 全套换向并置 Direction="down"；raw-IP drive 对 down 包
 // 再换 L3 地址=双换。实现后生成器强制 Direction="up" 转 Emit：L3.SrcIP 保持
-// legacy 换向值（=原 DstIP），L2 MAC 保持 legacy 换向值（down: src=02..02）。
+// legacy 换向值（=原 DstIP）；L2 由链层按最终方向（up）装配，不再取 legacy
+// 内部换向值——字节面上 MAC 与 legacy 不同，这是层链重构的既定行为。
 // 现状：无生成器注册，Plan 直接报错（红）。
 func TestSRV6Chain_DownNoDoubleSwap(t *testing.T) {
+	// eth 空配置：走缺省 MAC（DefaultSrc/DstMAC），供下面的换向断言。
 	p := layers.NewChainPlannerFromChain("srv6", []layers.Layer{
+		{Name: "eth", Config: map[string]interface{}{}},
 		{Name: "ip", Config: map[string]interface{}{"src": "2001:db8::1", "dst": "2001:db8::2"}},
 		{Name: "srv6", Config: map[string]interface{}{
 			"segment_list":     []interface{}{"2001:db8:a::1", "2001:db8:b::1", "2001:db8:c::1"},
@@ -141,8 +144,11 @@ func TestSRV6Chain_DownNoDoubleSwap(t *testing.T) {
 			t.Fatalf("down L3.DstIP = %q, want 2001:db8:c::1 (original final destination)", pkt.L3.DstIP)
 		}
 		// L2 MAC 由 legacy 换向后写入（down: src=原 dst）。drive 不再换。
-		if pkt.L2.SrcMAC != core.DefaultDstMAC {
-			t.Fatalf("down L2.SrcMAC = %q, want %q (legacy swapped)", pkt.L2.SrcMAC, core.DefaultDstMAC)
+		// 但生成器把 Direction 改回 "up" 转 Emit，链层统一按方向装配 L2：
+		// up 即 spec.SrcMAC→spec.DstMAC（见 l2For），故这里断言不换的值。
+		if pkt.L2.SrcMAC != core.DefaultSrcMAC || pkt.L2.DstMAC != core.DefaultDstMAC {
+			t.Fatalf("L2 MACs = %q/%q, want %q/%q (chain L2 assembled by direction)",
+				pkt.L2.SrcMAC, pkt.L2.DstMAC, core.DefaultSrcMAC, core.DefaultDstMAC)
 		}
 	}
 }

@@ -2099,10 +2099,25 @@ type SubFlowSpec struct {
 	GroupID *StrategyConfig `json:"group_id,omitempty"`
 }
 
-// VLAN configuration.
+// VLAN configuration. Outer is the 802.1Q tag next to the Ethernet header;
+// Inner, when non-nil, is a second tag (QinQ, 802.1ad) inside Outer. The
+// builder writes Inner's TPID as 0x8100 and Outer's as 0x88A8 when Inner is
+// present, matching the 802.1ad S-Tag/C-Tag order.
 type VLAN struct {
 	ID       uint16 `json:"id"`
 	Priority uint8  `json:"priority"`
+	Inner    *VLAN  `json:"inner,omitempty"`
+}
+
+// TagCount returns the number of 802.1Q tags this VLAN stack writes (1 or 2).
+func (v *VLAN) TagCount() int {
+	if v == nil {
+		return 0
+	}
+	if v.Inner != nil {
+		return 2
+	}
+	return 1
 }
 
 // IPv6Option is one IPv6 extension header option (RFC 8200 §4.2). Encoded as
@@ -2878,6 +2893,11 @@ type SCTPConfig struct {
 	// SHUTDOWN. The ABORT is sent client→server (up) with VerificationTag
 	// = serverVerTag, after all DATA chunks.
 	Abort bool `json:"abort,omitempty"`
+	// Handshake, when false, skips the 4-way association setup
+	// (INIT/INIT-ACK/COOKIE-ECHO/COOKIE-ACK) and starts directly with the
+	// DATA chunks — for fault-injection or "data only" captures. The
+	// teardown still follows Abort. True (default) = normal association.
+	Handshake *bool `json:"handshake,omitempty"`
 	// FragmentSize, when non-zero, splits each DATA chunk's user payload
 	// into multiple DATA chunks of at most this many user-data bytes.
 	// Per RFC 4960 §3.3.1, the first fragment carries the B flag

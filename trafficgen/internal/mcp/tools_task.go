@@ -95,7 +95,8 @@ type manageTasksInput struct {
 	Description string   `json:"description" jsonschema:"必填。一句话说明本次调用的目的（将展示给最终用户），不超过 50 字。每次调用必须填写此字段。"`
 	Action      string   `json:"action" jsonschema:"operation: create|create_batch|list|get|start|stop|delete|history"`
 	ID          string   `json:"id,omitempty" jsonschema:"task id (for get/start/stop/delete)"`
-	Name        string   `json:"name,omitempty" jsonschema:"task name (for create/create_batch)"`
+	Name        string   `json:"name,omitempty" jsonschema:"task name (for create/create_batch)（与 flowb_generate_traffic 的 task_name 等价，两个键都接受；同时给且不一致会被拒绝）"`
+	TaskName    string   `json:"task_name,omitempty" jsonschema:"name 的别名（等价；同时给且不一致会被拒绝）"`
 	StrategyIDs []string `json:"strategy_ids,omitempty" jsonschema:"strategy ids (for create)"`
 	// D-ROBUST-1（BUG-07②③）：描述文本不得含内嵌双引号——reflect.StructTag
 	// 在首个内嵌引号处截断（B17 回归，go vet mcp 可查）；内容按 batch.json
@@ -115,6 +116,22 @@ type manageTasksInput struct {
 	EndTime      int64                  `json:"end_time,omitempty" jsonschema:"history filter: unix seconds"`
 }
 
+// taskName resolves the task name from both spellings; giving both with
+// different values is rejected instead of silently picking one.
+func (in manageTasksInput) taskName() (string, error) {
+	switch {
+	case in.Name != "" && in.TaskName != "" && in.Name != in.TaskName:
+		return "", &jsonrpc.Error{
+			Code:    jsonrpc.CodeInvalidParams,
+			Message: fmt.Sprintf("name %q and task_name %q differ — give only one", in.Name, in.TaskName),
+		}
+	case in.Name != "":
+		return in.Name, nil
+	default:
+		return in.TaskName, nil
+	}
+}
+
 type manageTasksOutput struct {
 	Action string      `json:"action"`
 	Data   interface{} `json:"data"`
@@ -124,7 +141,7 @@ func (s *Server) registerTaskTools() {
 	mcp.AddTool(s.mcpServer,
 		&mcp.Tool{
 			Name:         "flowb_manage_tasks",
-			Description:  "Manage traffic tasks: create/create_batch/list/get/start/stop/delete/history. Use the 'action' field to select the operation. create_batch starts running IMMEDIATELY on creation (status=running, no separate start needed — calling action=start afterwards errors on an already-running task). Single create stays pending until you start it. Task responses carry the pcap artifact reference: download_url plus download_howto (HTTP) or output_config.pcap_path (stdio), and pcap_asset_id once auto-registered.",
+			Description:  "Manage traffic tasks: create/create_batch/list/get/start/stop/delete/history. Use the 'action' field to select the operation. create_batch creates the task and starts it automatically (status=running) — no separate start is needed. If an identical batch (same batch spec + output_config) is already pending or running, create_batch returns that task (same id, message task already exists) instead of creating a duplicate. To run a finished batch again, call action=start on its id (it resubmits the stored batch); calling start while it is already pending or running is rejected because the task is still active. Single create stays pending until you start it. Task responses carry the pcap artifact reference: download_url plus download_howto (HTTP) or output_config.pcap_path (stdio), and pcap_asset_id once auto-registered.",
 			OutputSchema: manageOutputSchema(),
 		},
 		s.handleManageTasks,
@@ -148,8 +165,12 @@ func (s *Server) handleManageTasks(ctx context.Context, req *mcp.CallToolRequest
 			s.auditLog(req, "flowb_manage_tasks", time.Since(start), "error", "resolve ports: "+rerr.Error())
 			return nil, manageTasksOutput{}, rerr
 		}
+		name, nerr := in.taskName()
+		if nerr != nil {
+			return nil, manageTasksOutput{}, nerr
+		}
 		body := mustMarshal(map[string]interface{}{
-			"name":          in.Name,
+			"name":          name,
 			"strategy_ids":  in.StrategyIDs,
 			"output_type":   in.OutputType,
 			"output_config": in.OutputConfig,
@@ -161,8 +182,12 @@ func (s *Server) handleManageTasks(ctx context.Context, req *mcp.CallToolRequest
 			s.auditLog(req, "flowb_manage_tasks", time.Since(start), "error", "resolve ports: "+rerr.Error())
 			return nil, manageTasksOutput{}, rerr
 		}
+		name, nerr := in.taskName()
+		if nerr != nil {
+			return nil, manageTasksOutput{}, nerr
+		}
 		body := mustMarshal(map[string]interface{}{
-			"name":          in.Name,
+			"name":          name,
 			"batch":         in.Batch,
 			"output_type":   in.OutputType,
 			"output_config": in.OutputConfig,

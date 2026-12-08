@@ -164,68 +164,205 @@ func submitBatchTask(t *testing.T, r *gin.Engine, name string) string {
 	return resp.Data["id"]
 }
 
-// TestStart_BatchTask_ReturnsClearError verifies that calling Start on a batch
-// task returns a clear 400 error explaining batch tasks are auto-started,
-// NOT the misleading "corrupt strategy_ids in task record".
-//
-// Before the fix, Start tried to json.Unmarshal the empty StrategyIDs field
-// and returned a 500 with "corrupt strategy_ids in task record" — confusing
-// to users since the batch task IS valid, just auto-started.
-//
-// 同时锁定：拒绝必须是无副作用的。此前 Start 先无条件把 DB 写成
-// "starting" 并把 Progress 清零、ErrorMessage 清空，之后才判断 batch，
-// 于是这条已成功的任务被改成 error/progress=0——流量确实发出去了，记录
-// 却判失败（客户端 2026-11-23 报告问题 1）。本用例断言状态与进度原封
-// 不动（原断言 want 'error' 正是把该副作用当成了规格）。
-func TestStart_BatchTask_ReturnsClearError(t *testing.T) {
+// TestStart_BatchTask_RerunsAfterCompletion: create_batch 自动开始；跑完之后
+// 调 start 应能重跑（旧行为是硬拒绝 "cannot be restarted"），且拒绝只读、
+// 不改记录。跑到 completed 后再次 start → 任务回到 running 并能再次完成。
+func TestStart_BatchTask_RerunsAfterCompletion(t *testing.T) {
 	_, e, db, r := setupBatchTestEnv(t)
 	defer e.Stop()
 
-	taskID := submitBatchTask(t, r, "batch-start-err")
+	taskID := submitBatchTask(t, r, "batch-rerun")
 
-	// Wait for the batch task to complete (it's auto-started on creation).
-	deadline := time.Now().Add(5 * time.Second)
+	waitStatus := func(want ...string) storage.TaskModel {
+		deadline := time.Now().Add(5 * time.Second)
+		var tm storage.TaskModel
+		for time.Now().Before(deadline) {
+			db.First(&tm, "id = ?", taskID)
+			for _, w := range want {
+				if tm.Status == w {
+					return tm
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("task status = %q, want one of %v", tm.Status, want)
+		return tm
+	}
+	waitStatus("completed", "error", "failed")
+
+	req := httptest.NewRequest("POST", "/tasks/"+taskID+"/start", strings.NewReader(""))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("rerun start: status = %d, body = %s", w.Code, w.Body.String())
+	}
+	// 重跑必须真的再跑一轮并再次收尾，而不是停在 running 或直接报错。
+	again := waitStatus("completed")
+	if again.StartedAt == nil || again.CompletedAt == nil {
+		t.Fatalf("rerun 后时间戳缺失: started=%v completed=%v", again.StartedAt, again.CompletedAt)
+	}
+}
+
+// TestCreateBatch_DuplicateReturnsRunningTask: 同配置（batch + output_config）
+// 已有 running 的任务时，再次 create_batch 不新建，直接返回原任务 id 与状态。
+func TestCreateBatch_DuplicateReturnsRunningTask(t *testing.T) {
+	_, e, db, r := setupBatchTestEnv(t)
+	defer e.Stop()
+
+	taskID := submitBatchTask(t, r, "batch-dup")
+
+	// 再发一次完全相同的请求：pcap 路径必须一致，否则输出配置不同、不属于"同配置"。
 	var tm storage.TaskModel
+	db.First(&tm, "id = ?", taskID)
+	var oc map[string]interface{}
+	json.Unmarshal([]byte(tm.OutputConfig), &oc)
+	pcapPath, _ := oc["pcap_path"].(string)
+	body := `{"name":"batch-dup","batch":{"classes":[` +
+		`{"id":"tcp","type":"tcp","flow_count":1,"config":{"tcp":{"handshake":true,"termination":true}},"tuples":{"src_ip":{"strategy":"fixed","value":"10.0.0.1"},"dst_ip":{"strategy":"fixed","value":"10.0.0.2"},"src_port":{"strategy":"fixed","value":1000},"dst_port":{"strategy":"fixed","value":80}}}` +
+		`]},"output_type":"pcap","output_config":{"pcap_path":"` + pcapPath + `"}}`
+	req := httptest.NewRequest("POST", "/tasks/batch", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("duplicate create_batch: status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Data map[string]string `json:"data"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &resp)
+	if resp.Data["id"] != taskID {
+		t.Fatalf("duplicate 返回 id = %q, want %q", resp.Data["id"], taskID)
+	}
+	if resp.Data["message"] != "task already exists" {
+		t.Fatalf("duplicate 文案 = %q", resp.Data["message"])
+	}
+}
+
+// TestCreateBatch_SameBatchDifferentNameIsDuplicate: 幂等键是 batch 规格 +
+// output_config，任务名不参与——换个名字提交同一份 batch 仍是同一个任务。
+// 若名字进了比较键，同配置的第二次提交就会建出第二条并一起去写同一个 pcap。
+func TestCreateBatch_SameBatchDifferentNameIsDuplicate(t *testing.T) {
+	_, e, db, r := setupBatchTestEnv(t)
+	defer e.Stop()
+
+	taskID := submitBatchTask(t, r, "batch-dup-name-a")
+	var tm storage.TaskModel
+	db.First(&tm, "id = ?", taskID)
+	var oc map[string]interface{}
+	json.Unmarshal([]byte(tm.OutputConfig), &oc)
+	pcapPath, _ := oc["pcap_path"].(string)
+	// 先把它钉在 running：任务跑得快，不等就成了终态，而终态同配置允许重建。
+	if err := db.Model(&storage.TaskModel{}).Where("id = ?", taskID).
+		Update("status", "running").Error; err != nil {
+		t.Fatalf("pin running: %v", err)
+	}
+
+	body := `{"name":"batch-dup-name-b","batch":{"classes":[` +
+		`{"id":"tcp","type":"tcp","flow_count":1,"config":{"tcp":{"handshake":true,"termination":true}},"tuples":{"src_ip":{"strategy":"fixed","value":"10.0.0.1"},"dst_ip":{"strategy":"fixed","value":"10.0.0.2"},"src_port":{"strategy":"fixed","value":1000},"dst_port":{"strategy":"fixed","value":80}}}` +
+		`]},"output_type":"pcap","output_config":{"pcap_path":"` + pcapPath + `"}}`
+	req := httptest.NewRequest("POST", "/tasks/batch", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Data map[string]string `json:"data"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &resp)
+	if resp.Data["id"] != taskID {
+		t.Fatalf("换名同配置应命中同一条任务：id = %q, want %q", resp.Data["id"], taskID)
+	}
+}
+
+// TestStart_BatchTask_RejectsWhileRunning: 行是 running 且引擎里确实还有这条
+// 任务时必须拒绝重跑（只读拒绝，不改记录）。判据从"batch 一律算在跑"改成
+// "问引擎"之后，这条拒绝路径的覆盖面变得依赖新判据，必须单独钉住——
+// 否则"batch 永远拒绝"或"batch 永远放行"两种错法里有一种会混过去。
+func TestStart_BatchTask_RejectsWhileRunning(t *testing.T) {
+	_, e, db, r := setupBatchTestEnv(t)
+	defer e.Stop()
+
+	pcapPath := t.TempDir() + "/long-running.pcap"
+	// time 流控 60 秒：任务不会在测试窗口内自然结束。
+	body := `{"name":"batch-long","batch":{"classes":[` +
+		`{"id":"tcp","type":"tcp","flow_count":100000,"config":{"tcp":{"handshake":true,"termination":true}},"tuples":{"src_ip":{"strategy":"fixed","value":"10.0.0.1"},"dst_ip":{"strategy":"fixed","value":"10.0.0.2"},"src_port":{"strategy":"fixed","value":1000},"dst_port":{"strategy":"fixed","value":80}}}` +
+		`],"global":{"duration_seconds":60}},"output_type":"pcap","output_config":{"pcap_path":"` + pcapPath + `"}}`
+	req := httptest.NewRequest("POST", "/tasks/batch", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create: status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var created struct {
+		Data map[string]string `json:"data"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &created)
+	taskID := created.Data["id"]
+
+	// 必须还在跑：给引擎一点时间提交，然后确认 taskStore 里有它。
+	var status *core.TaskStatus
+	for i := 0; i < 100; i++ {
+		if st, err := e.GetTaskStatus(taskID); err == nil && st.Status == "running" {
+			status = st
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if status == nil {
+		t.Skip("任务在断言前已结束，无法覆盖 running 拒绝路径")
+	}
+
+	req = httptest.NewRequest("POST", "/tasks/"+taskID+"/start", strings.NewReader(""))
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "already running") {
+		t.Fatalf("running 任务重跑：status = %d, body = %s，want 400 already running",
+			w.Code, w.Body.String())
+	}
+	// 拒绝路径只读：记录仍是 running，没被改成 error/starting。
+	var tm storage.TaskModel
+	db.First(&tm, "id = ?", taskID)
+	if tm.Status != "running" {
+		t.Fatalf("拒绝后记录状态 = %q, want running（拒绝路径必须只读）", tm.Status)
+	}
+}
+
+// TestStart_BatchTask_StaleRunningRecordReruns: 行是 running 但引擎里没有它
+// （进程重启 / 建单后没提交成功）时必须能重跑——不能永远卡在
+// "task is already running"。旧实现把 batch 一律当在跑，这条路径完全走不通。
+func TestStart_BatchTask_StaleRunningRecordReruns(t *testing.T) {
+	_, e, db, r := setupBatchTestEnv(t)
+	defer e.Stop()
+
+	taskID := submitBatchTask(t, r, "batch-stale")
+	// 等它自己跑完，再从引擎里清掉（模拟"引擎没有这条任务、库里还是 running"）。
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
+		var tm storage.TaskModel
 		db.First(&tm, "id = ?", taskID)
 		if tm.Status == "completed" || tm.Status == "error" || tm.Status == "failed" {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if tm.Status != "completed" {
-		t.Fatalf("precondition: batch task status = %q, want 'completed'", tm.Status)
+	e.StopTask(taskID) // 引擎里已结束的任务这里返回错误，忽略即可
+	if err := db.Model(&storage.TaskModel{}).Where("id = ?", taskID).
+		Update("status", "running").Error; err != nil {
+		t.Fatalf("set stale running: %v", err)
 	}
-	statusBefore, progressBefore := tm.Status, tm.Progress
 
-	// Now call Start on it.
 	req := httptest.NewRequest("POST", "/tasks/"+taskID+"/start", strings.NewReader(""))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400; body = %s", w.Code, w.Body.String())
-	}
-	body := w.Body.String()
-	if !strings.Contains(body, "auto-started") {
-		t.Errorf("body = %q; want error mentioning 'auto-started'", body)
-	}
-	if strings.Contains(body, "corrupt strategy_ids") {
-		t.Errorf("body = %q; must NOT mention 'corrupt strategy_ids' (misleading)", body)
-	}
-
-	// 拒绝必须只读：状态/进度/错误信息都不能被这次误调改写。
-	db.First(&tm, "id = ?", taskID)
-	if tm.Status != statusBefore {
-		t.Errorf("task status = %q after rejected start, want unchanged %q "+
-			"(a rejected start must not rewrite a finished task)", tm.Status, statusBefore)
-	}
-	if tm.Progress != progressBefore {
-		t.Errorf("task progress = %v after rejected start, want unchanged %v", tm.Progress, progressBefore)
-	}
-	if tm.ErrorMessage != "" {
-		t.Errorf("task error_message = %q after rejected start, want empty", tm.ErrorMessage)
+	if w.Code != http.StatusOK {
+		t.Fatalf("stale running 应可重跑：status = %d, body = %s", w.Code, w.Body.String())
 	}
 }
 

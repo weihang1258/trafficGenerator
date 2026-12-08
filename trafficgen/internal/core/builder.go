@@ -17,6 +17,10 @@ const (
 	EtherTypeSV    = 0x88BA
 	EtherTypeIPv6  = 0x86DD
 	EtherTypeISIS  = 0x8870
+	// VLAN tags (IEEE 802.1Q / 802.1ad). EtherTypeVLAN is the C-Tag TPID,
+	// EtherTypeQinQService the S-Tag TPID used for the outer tag of a QinQ stack.
+	EtherTypeVLAN        = 0x8100
+	EtherTypeQinQService = 0x88A8
 	// EtherTypeTEB is Transparent Ethernet Bridging (0x6558): the GRE
 	// Protocol Type used by NVGRE (RFC 7637 §3) and GENEVE (RFC 8926 §5)
 	// to carry a complete inner Ethernet frame.
@@ -1026,12 +1030,11 @@ func (b *Builder) writeL2(dst []byte, config PacketConfig, pppoePayloadLen uint1
 	// 0x8864 for Session Data, 0x8863 for Discovery — regardless of
 	// L2Config.EtherType. The PPPoE header is written right after the
 	// Ethernet header (offset 14, or 18 with VLAN).
+	// vlanHdrLen grows by 4 bytes per 802.1Q tag (QinQ stacks two).
+	vlanHdrLen := 14 + 4*config.L2.VLAN.TagCount()
 	pppoeOff := 0
 	if config.L2.PPPoE != nil {
-		pppoeOff = 14
-		if config.L2.VLAN != nil {
-			pppoeOff = 18
-		}
+		pppoeOff = vlanHdrLen
 		if config.L2.PPPoE.Code == PPPoECodeSessionData {
 			etherType = EtherTypePPPoESession
 		} else {
@@ -1045,23 +1048,29 @@ func (b *Builder) writeL2(dst []byte, config PacketConfig, pppoePayloadLen uint1
 	// Ethernet header (offset 14, or 18 with VLAN).
 	mplsOff := 0
 	if config.L2.MPLS != nil {
-		mplsOff = 14
-		if config.L2.VLAN != nil {
-			mplsOff = 18
-		}
+		mplsOff = vlanHdrLen
 		if config.L2.MPLS.Multicast {
 			etherType = EtherTypeMPLSMulticast
 		} else {
 			etherType = EtherTypeMPLSUnicast
 		}
 	}
-	if config.L2.VLAN != nil {
+	switch config.L2.VLAN.TagCount() {
+	case 2:
+		// QinQ (802.1ad): [dstMAC][srcMAC][S-TPID 0x88A8][S-Tag][C-TPID 0x8100][C-Tag][EtherType]
+		outer, inner := config.L2.VLAN, config.L2.VLAN.Inner
+		binary.BigEndian.PutUint16(dst[12:14], EtherTypeQinQService)
+		binary.BigEndian.PutUint16(dst[14:16], (uint16(outer.Priority)<<13)|(outer.ID&0x0FFF))
+		binary.BigEndian.PutUint16(dst[16:18], EtherTypeVLAN)
+		binary.BigEndian.PutUint16(dst[18:20], (uint16(inner.Priority)<<13)|(inner.ID&0x0FFF))
+		binary.BigEndian.PutUint16(dst[20:22], etherType)
+	case 1:
 		// [dstMAC(6)][srcMAC(6)][TPID 0x8100(2)][VLAN tag(2)][EtherType(2)]
-		binary.BigEndian.PutUint16(dst[12:14], 0x8100)
+		binary.BigEndian.PutUint16(dst[12:14], EtherTypeVLAN)
 		vlanTag := (uint16(config.L2.VLAN.Priority) << 13) | (config.L2.VLAN.ID & 0x0FFF)
 		binary.BigEndian.PutUint16(dst[14:16], vlanTag)
 		binary.BigEndian.PutUint16(dst[16:18], etherType)
-	} else {
+	default:
 		binary.BigEndian.PutUint16(dst[12:14], etherType)
 	}
 	if config.L2.PPPoE != nil {

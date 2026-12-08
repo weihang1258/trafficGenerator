@@ -891,6 +891,19 @@ func (e *Engine) SubmitTask(task Task) error {
 }
 
 // StopTask stops a running task.
+// CancelTask stops a task if the engine still owns it and reports whether it
+// did. Unlike StopTask it is idempotent (a task that already finished or was
+// never submitted is not an error) — the restart path needs "cancel whatever
+// is running, then resubmit" without tripping over the completed-task case.
+func (e *Engine) CancelTask(taskID string) bool {
+	if _, err := e.GetTaskStatus(taskID); err != nil {
+		return false
+	}
+	// StopTask 会删 taskStore 条目（释放 active 槽位）；并发下条目可能刚好
+	// 被完成回调删掉，此时视为"已不在运行"，返回 false 即可。
+	return e.StopTask(taskID) == nil
+}
+
 func (e *Engine) StopTask(taskID string) error {
 	e.taskMu.Lock()
 	defer e.taskMu.Unlock()

@@ -297,6 +297,9 @@ func (p *ChainPlanner) drive(ctx context.Context, chain []Layer, gens []LayerGen
 
 	// 1. 把 flow 级 spec 值映射进各层 config（手动值 > schema 默认值）。
 	chain = p.applySpecToChain(chain, spec)
+	// 链上显式 eth 层给过的 MAC 优先于 Plan 的缺省兜底：分层调 Plan 时
+	// spec 可能已带默认值，裸链时靠这里还原用户写的值（无 eth 层则不动）。
+	spec = p.chainMACs(spec)
 
 	// 2. 自内向外实例化生成器；相邻层用通道连接（内层产出 → 外层消费）。
 	//    gens 已由 Plan 预实例化（instantiateGens），此处直接使用。

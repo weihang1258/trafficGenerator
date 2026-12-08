@@ -24,7 +24,11 @@ func flowMetaFor(spec core.FlowSpec) FlowMeta {
 	// 校验器/集成测试经 Meta.CksumEngine 复算 IPv4 头校验和与伪头求和
 	// （生成路径的 builder 内联计算不变，此句柄只作对拍用途）。
 	return FlowMeta{
-		SrcMAC: spec.SrcMAC, DstMAC: spec.DstMAC,
+		// 层 Meta.SrcMAC/DstMAC 只作"eth 层名下的角色"占位：帧 L2 由各生成器/
+		// l2For 解析 spec.DstMAC(对端)→spec.SrcMAC(本端)，或协议层自行推导。
+		// 故意留空——填 spec 值会让生成器的"Meta 兜底"抢在 emit 的组播推导
+		// 之前（ARP 请求广播、SSDP/DHCP 组播），且角色在此处是反的。
+		SrcMAC: "", DstMAC: "",
 		SV: spec.SV, GOOSE: spec.GOOSE, ARP: spec.ARP, ISIS: spec.ISIS, ICMPv6: spec.ICMPv6, ICMP: spec.ICMP, H323: spec.H323, MPLS: spec.MPLS, NGAP: spec.NGAP, Telnet: spec.Telnet, SIP: spec.SIP, Radius: spec.Radius,
 		FlowIndex:   spec.FlowIndex,
 		CksumEngine: NewIPCksumComputer(),
@@ -302,11 +306,34 @@ func isDynObject(v interface{}) bool {
 	return has
 }
 
-// applySpecToChain maps flow-level spec values into each layer's config.
-// 手动值 > schema 默认值：只有 spec 上非零/非空的值才写入 config；spec.TCP
-// 为 nil 时（独立 tcp flow 无子配置）完全不动 tcp 层 config，让 schema 默认
-// 生效（handshake=true / termination=true / mss=1460 / window_size=65535）——
-// 绝不能把 TCPConfig 零值 false 覆盖成用户意图。
+// chainMACs 把用户链上 eth 层显式写的 MAC 回填 spec（仅静态标量；动态对
+// 象由 worker 的 resolveLayerTuple 逐流解析，这里不碰）。没有 eth 层时 spec
+// 保持原值，交由 Plan 的 eth 层缺省兜底补默认。
+//
+// 注意角色：flat 路径 spec.SrcMAC=eth.src_mac、spec.DstMAC=eth.dst_mac；
+// 而 l2For 会把 spec 原样放进 up 方向（SrcMAC→帧源、DstMAC→帧目的），且
+// 终结层按 spec.SrcMAC 作帧源。逐包核对下，链路径要得到 eth.src_mac 作为
+// 帧源，必须写 spec.DstMAC —— 这是既有链路径的语义，保持不动。
+func (p *ChainPlanner) chainMACs(spec core.FlowSpec) core.FlowSpec {
+	for _, l := range p.chain {
+		if l.Name != "eth" {
+			continue
+		}
+		if v, has := l.Config["src_mac"]; has && !isDynObject(v) {
+			if s, ok := v.(string); ok && s != "" {
+				spec.DstMAC = s
+			}
+		}
+		if v, has := l.Config["dst_mac"]; has && !isDynObject(v) {
+			if s, ok := v.(string); ok && s != "" {
+				spec.SrcMAC = s
+			}
+		}
+		break
+	}
+	return spec
+}
+
 func (p *ChainPlanner) applySpecToChain(chain []Layer, spec core.FlowSpec) []Layer {
 	r := p.effectiveRegistry()
 	out := make([]Layer, len(chain))

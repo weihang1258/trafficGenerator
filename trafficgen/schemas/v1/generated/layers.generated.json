@@ -5013,6 +5013,10 @@
           "min": 16,
           "max": 1000000
         },
+        "handshake": {
+          "type": "bool",
+          "default": true
+        },
         "heartbeats": {
           "type": "object"
         },

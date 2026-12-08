@@ -1201,129 +1201,29 @@ func (h *TaskHandler) CreateBatch(c *gin.Context) {
 		return
 	}
 
-	taskID := uuid.New().String()
-
-	// Resolve output: interface name for port_group, resolved path for pcap.
-	// both = interface (primary) + shadow pcap path (defaulted from the task
-	// id and persisted into output_config so the auto-register hook and the
-	// response surface can find the file).
-	outputMode := "pcap"
-	iface := ""
-	pcapFile := ""
-	shadowPcap := ""
-	var err error
-	if req.OutputType == "port_group" {
-		outputMode = "interface"
-		iface, err = h.resolvePortGroupIface(req.OutputConfig.PortGroupID)
-		if err != nil {
-			BadRequest(c, err.Error())
-			return
-		}
-	} else if req.OutputType == "both" {
-		outputMode = "interface"
-		iface, err = h.resolvePortGroupIface(req.OutputConfig.PortGroupID)
-		if err != nil {
-			BadRequest(c, err.Error())
-			return
-		}
-		if req.OutputConfig.PcapPath == "" {
-			req.OutputConfig.PcapPath = "pcap/" + taskID + "_shadow.pcap"
-		}
-		resolved, err := resolvePcapPath(req.OutputConfig.PcapPath)
-		if err != nil {
-			BadRequest(c, err.Error())
-			return
-		}
-		shadowPcap = resolved
-		req.OutputConfig.PcapPath = resolved
-	} else {
-		resolved, err := resolvePcapPath(req.OutputConfig.PcapPath)
-		if err != nil {
-			BadRequest(c, err.Error())
-			return
-		}
-		pcapFile = resolved
-	}
-
-	// Detect dual-port replay: a replay class with direction="dual" OR an
-	// explicit interface2 in the output config (§16.11). Dual-port routes c2s
-	// packets to the primary interface and s2c to the second.
-	dualPort := req.OutputConfig != nil && req.OutputConfig.Interface2 != ""
-	if !dualPort {
-		for _, class := range req.Batch.Classes {
-			if class.Type == "replay" && len(class.Replay) > 0 {
-				var rs struct {
-					Direction string `json:"direction"`
-				}
-				if json.Unmarshal(class.Replay, &rs) == nil && rs.Direction == "dual" {
-					dualPort = true
-					break
-				}
-			}
-		}
-	}
-	// both×dual rejection comes before the dual-port validation below so the
-	// message names the real constraint, not the missing interface2.
-	if req.OutputType == "both" && dualPort {
-		BadRequest(c, errBothDual)
-		return
-	}
-	if dualPort && outputMode == "interface" && req.OutputType != "both" && (req.OutputConfig == nil || req.OutputConfig.Interface2 == "") {
-		BadRequest(c, "dual-port replay requires a second interface (interface2 in output_config)")
-		return
-	}
-
-	// Create + register the output writer BEFORE submitting (avoids race).
-	var writer core.PacketWriter
-	if outputMode == "interface" {
-		if req.OutputType == "both" {
-			// both: NIC primary + best-effort shadow pcap. Shadow issues
-			// degrade to the task's shadow_note; NIC issues fail the task.
-			// batch 是单 engine task 单消费者——不经共享注册表,直接开。
-			sink, serr := output.NewPCAPWriterWithCap(shadowPcap, defaultShadowPcapMaxBytes)
-			if serr != nil {
-				InternalError(c, "failed to create shadow pcap writer: "+serr.Error())
-				return
-			}
-			writer, err = newShadowPacketWriterWithSink(iface, &pcapPacketWriter{w: sink}, func(msg string) {
-				h.noteShadowIssue(taskID, msg)
-			})
-			if err != nil {
-				sink.Close()
-			}
-		} else {
-			writer, err = newInterfacePacketWriter(iface)
-		}
-	} else {
-		writer, err = newPcapPacketWriter(pcapFile)
-	}
-	if err != nil {
-		InternalError(c, "failed to create output writer: "+err.Error())
-		return
-	}
-	if dualPort {
-		// Register a dual-port writer pair: c2s -> primary, s2c -> secondary.
-		var writer2 core.PacketWriter
-		if outputMode == "interface" {
-			writer2, err = newInterfacePacketWriter(req.OutputConfig.Interface2)
-		} else {
-			// Dual-file pcap output: append ".s2c" to the pcap path.
-			writer2, err = newPcapPacketWriter(pcapFile + ".s2c")
-		}
-		if err != nil {
-			writer.Close()
-			InternalError(c, "failed to create second output writer: "+err.Error())
-			return
-		}
-		h.engine.RegisterDualWriter(taskID, writer, writer2)
-	} else {
-		h.engine.RegisterOutputWriter(taskID, writer)
-	}
-
-	// Persist a task record (StrategyIDs empty; BatchConfig holds the spec).
+	// create_batch 会自动创建并立即开始任务。同配置（batch + output_config）
+	// 已有 pending/running 任务时直接返回那一条（"已存在即自动开始"），不再
+	// 重复建单；已有同配置但已终态的任务时允许重建。规范 JSON 与单任务
+	// create 的幂等算法同源：比较的是排序后的编码，字段顺序不影响命中。
 	batchJSON, _ := json.Marshal(req.Batch)
 	outputConfigJSON, _ := json.Marshal(req.OutputConfig)
-	now := currentTime()
+	var existingBatch storage.TaskModel
+	if err := h.db.Where("user_id = ? AND batch_config = ? AND output_config = ? AND status IN ?",
+		userID, string(batchJSON), string(outputConfigJSON),
+		[]string{"pending", "running", "starting"}).First(&existingBatch).Error; err == nil {
+		Success(c, map[string]string{
+			"id":      existingBatch.ID,
+			"status":  existingBatch.Status,
+			"message": "task already exists",
+		})
+		return
+	}
+
+	taskID := uuid.New().String()
+	// 先落一份待建记录：both 模式的影子路径由 task id 派生，要写回
+	// output_config（auto-register 与响应面从这里读）——resolveBatchOutput
+	// 直接改它，随后原样用于建单。重复 create 的幂等比较仍用请求原样的
+	// output_config（上面已编码），派生路径不会污染比较键。
 	taskModel := &storage.TaskModel{
 		ID:           taskID,
 		UserID:       userID,
@@ -1333,8 +1233,40 @@ func (h *TaskHandler) CreateBatch(c *gin.Context) {
 		OutputType:   req.OutputType,
 		OutputConfig: string(outputConfigJSON),
 		Status:       "running",
-		StartedAt:    &now,
 	}
+
+	// Resolve output: interface name for port_group, resolved path for pcap.
+	// both = interface (primary) + shadow pcap path (defaulted from the task
+	// id and persisted into output_config so the auto-register hook and the
+	// response surface can find the file). Dual-port detection and the
+	// both×dual rejection live here too — the restart path reuses them.
+	dualPort, iface, pcapFile, ok := h.resolveBatchOutput(c, taskModel, false)
+	if !ok {
+		return
+	}
+	// 双端口目标：输出配置里显式给的 interface2（replay direction="dual"
+	// 但没有第二网卡的组合已在 resolveBatchOutput 里拒绝）。
+	interface2 := ""
+	if dualPort {
+		var oc OutputConfigRequest
+		json.Unmarshal([]byte(taskModel.OutputConfig), &oc)
+		interface2 = oc.Interface2
+	}
+
+	// Create + register the output writer BEFORE submitting (avoids race).
+	writer, writer2, ok := h.buildBatchWriters(c, taskID, req.OutputType, iface, pcapFile, dualPort, interface2)
+	if !ok {
+		return
+	}
+	if dualPort {
+		h.engine.RegisterDualWriter(taskID, writer, writer2)
+	} else {
+		h.engine.RegisterOutputWriter(taskID, writer)
+	}
+
+	// Persist the task record (StrategyIDs empty; BatchConfig holds the spec).
+	now := currentTime()
+	taskModel.StartedAt = &now
 	if err := h.db.Create(taskModel).Error; err != nil {
 		h.releaseBatchWriters(taskID, dualPort)
 		InternalError(c, "failed to create task record: "+err.Error())
@@ -1345,11 +1277,7 @@ func (h *TaskHandler) CreateBatch(c *gin.Context) {
 	// record is persisted (so a failure leaves a clear audit trail) but
 	// BEFORE SubmitTask (so the engine never sees a task whose NIC can't
 	// fit the packets). On failure the task is marked failed.
-	interface2ForDual := ""
-	if dualPort && req.OutputConfig != nil {
-		interface2ForDual = req.OutputConfig.Interface2
-	}
-	if _, err := h.ensureTaskMTU(taskModel, interface2ForDual); err != nil {
+	if _, err := h.ensureTaskMTU(taskModel, interface2); err != nil {
 		// 终态先落库、writer 后释放：终态落库是原子的（谓词 running），
 		// 之后迟到的进度写入会被终态谓词挡住；release 放 defer，写库失败
 		// 的路径也能收回句柄。
@@ -1388,12 +1316,10 @@ func (h *TaskHandler) CreateBatch(c *gin.Context) {
 		UserID:     userID,
 		Protocol:   "batch",
 		Batch:      req.Batch,
-		OutputMode: outputMode,
+		OutputMode: batchOutputMode(req.OutputType),
 		Interface:  iface,
+		Interface2: interface2,
 		PcapFile:   pcapFile,
-	}
-	if dualPort && req.OutputConfig != nil {
-		coreTask.Interface2 = req.OutputConfig.Interface2
 	}
 	if err := h.engine.SubmitTask(coreTask); err != nil {
 		taskModel.Status = "error"
@@ -1427,6 +1353,239 @@ func (h *TaskHandler) CreateBatch(c *gin.Context) {
 // it failed. Dual-port tasks register through RegisterDualWriter, so calling
 // only UnregisterOutputWriter leaves both writers (and their file/NIC handles)
 // in the engine forever — the single-writer map never held them.
+// batchOutputMode maps the task's output_type to the engine's output mode.
+func batchOutputMode(outputType string) string {
+	if outputType == "port_group" || outputType == "both" {
+		return "interface"
+	}
+	return "pcap"
+}
+
+// resolveBatchOutput resolves a batch task's output into the engine-facing
+// triple (dualPort, iface, pcapFile) from the task's stored OutputType /
+// OutputConfig, and writes any derived shadow path back into
+// task.OutputConfig so it is persisted with the record.
+//
+// CreateBatch and restartBatchTask both call it — the both×dual rejection,
+// the dual-port detection (interface2 OR a replay class with
+// direction="dual") and the pcap path resolution must not drift apart.
+//
+// reuse=true（重跑）：pcap 路径在建单时已是 resolvePcapPath 固化过的值，
+// 这里原样沿用，不重解析、不重建目录——两次运行的路径必须一致。
+// reuse=false（建单）：走 resolvePcapPath（相对路径落到 pcap/，建父目录），
+// both 模式的影子路径缺省由 task id 派生。
+//
+// 失败时已写好响应并返回 ok=false。
+func (h *TaskHandler) resolveBatchOutput(c *gin.Context, task *storage.TaskModel, reuse bool) (dualPort bool, iface, pcapFile string, ok bool) {
+	var oc OutputConfigRequest
+	if task.OutputConfig != "" {
+		if err := json.Unmarshal([]byte(task.OutputConfig), &oc); err != nil {
+			BadRequest(c, "corrupt output_config in task record: "+err.Error())
+			return false, "", "", false
+		}
+	}
+	if task.OutputType == "port_group" || task.OutputType == "both" {
+		resolved, err := h.resolvePortGroupIface(oc.PortGroupID)
+		if err != nil {
+			BadRequest(c, err.Error())
+			return false, "", "", false
+		}
+		iface = resolved
+	}
+	if task.OutputType == "both" && oc.PcapPath == "" {
+		oc.PcapPath = "pcap/" + task.ID + "_shadow.pcap"
+	}
+	// 建单时解析并写回（影路径让 auto-register 找得到）；重跑原样沿用。
+	if oc.PcapPath != "" && !reuse {
+		resolved, err := resolvePcapPath(oc.PcapPath)
+		if err != nil {
+			BadRequest(c, err.Error())
+			return false, "", "", false
+		}
+		oc.PcapPath = resolved
+	}
+	// pcap 落盘路径：pcap/both 都用它；port_group 无 pcap（双端口的 .s2c 由
+	// buildBatchWriters 从它派生）。
+	if batchOutputMode(task.OutputType) == "pcap" || task.OutputType == "both" {
+		pcapFile = oc.PcapPath
+	}
+
+	// Detect dual-port replay: a replay class with direction="dual" OR an
+	// explicit interface2 in the output config (§16.11). Dual-port routes c2s
+	// packets to the primary interface and s2c to the second.
+	dualPort = oc.Interface2 != ""
+	if !dualPort {
+		var batch core.BatchSpec
+		if json.Unmarshal([]byte(task.BatchConfig), &batch) == nil {
+			for _, class := range batch.Classes {
+				if class.Type == "replay" && len(class.Replay) > 0 {
+					var rs struct {
+						Direction string `json:"direction"`
+					}
+					if json.Unmarshal(class.Replay, &rs) == nil && rs.Direction == "dual" {
+						dualPort = true
+						break
+					}
+				}
+			}
+		}
+	}
+	// both×dual rejection comes before the dual-port validation below so the
+	// message names the real constraint, not the missing interface2.
+	if task.OutputType == "both" && dualPort {
+		BadRequest(c, errBothDual)
+		return false, "", "", false
+	}
+	if dualPort && batchOutputMode(task.OutputType) == "interface" && oc.Interface2 == "" {
+		BadRequest(c, "dual-port replay requires a second interface (interface2 in output_config)")
+		return false, "", "", false
+	}
+
+	if res, err := json.Marshal(&oc); err == nil {
+		task.OutputConfig = string(res)
+	}
+	return dualPort, iface, pcapFile, true
+}
+
+// buildBatchWriters creates the output writer(s) for a batch task from the
+// resolved output triple. Single-port returns writer2=nil; dual-port returns
+// both (pcap: "<path>.s2c"; interface: secondary NIC).
+//
+// 失败时已写好响应（并关掉已开的那一个），返回 ok=false。
+func (h *TaskHandler) buildBatchWriters(c *gin.Context, taskID, outputType, iface, pcapFile string, dualPort bool, interface2 string) (core.PacketWriter, core.PacketWriter, bool) {
+	outputMode := batchOutputMode(outputType)
+	var writer core.PacketWriter
+	var err error
+	if outputMode == "interface" {
+		if outputType == "both" {
+			// both: NIC primary + best-effort shadow pcap. Shadow issues
+			// degrade to the task's shadow_note; NIC issues fail the task.
+			// batch 是单 engine task 单消费者——不经共享注册表,直接开。
+			sink, serr := output.NewPCAPWriterWithCap(pcapFile, defaultShadowPcapMaxBytes)
+			if serr != nil {
+				InternalError(c, "failed to create shadow pcap writer: "+serr.Error())
+				return nil, nil, false
+			}
+			writer, err = newShadowPacketWriterWithSink(iface, &pcapPacketWriter{w: sink}, func(msg string) {
+				h.noteShadowIssue(taskID, msg)
+			})
+			if err != nil {
+				sink.Close()
+			}
+		} else {
+			writer, err = newInterfacePacketWriter(iface)
+		}
+	} else {
+		writer, err = newPcapPacketWriter(pcapFile)
+	}
+	if err != nil {
+		InternalError(c, "failed to create output writer: "+err.Error())
+		return nil, nil, false
+	}
+	var writer2 core.PacketWriter
+	if dualPort {
+		// Register a dual-port writer pair: c2s -> primary, s2c -> secondary.
+		if outputMode == "interface" {
+			writer2, err = newInterfacePacketWriter(interface2)
+		} else {
+			// Dual-file pcap output: append ".s2c" to the pcap path.
+			writer2, err = newPcapPacketWriter(pcapFile + ".s2c")
+		}
+		if err != nil {
+			writer.Close()
+			InternalError(c, "failed to create second output writer: "+err.Error())
+			return nil, nil, false
+		}
+	}
+	return writer, writer2, true
+}
+
+// restartBatchTask re-runs a batch task (create_batch auto-starts, so this is
+// the "run it again" entry). It cancels the engine task if it is still alive,
+// rebuilds the core.Task from the stored BatchConfig, and submits it under the
+// SAME task id — history, audit and the pcap artifact reference therefore stay
+// on one record. A second start while it is pending/running is rejected by the
+// "task is already running" guard in Start before reaching here.
+//
+// 输出装配从 CreateBatch 收敛而来（两者共用 buildBatchWriters /
+// resolveBatchOutput）——重跑若与建单各写一套，双端口/影子/MUT/错误文案就会
+// 各自漂移。差异只有一处：pcap 不重开文件（见 resolveBatchOutput 的 reuse）。
+func (h *TaskHandler) restartBatchTask(c *gin.Context, task *storage.TaskModel, userID string) {
+	dualPort, iface, pcapFile, ok := h.resolveBatchOutput(c, task, true)
+	if !ok {
+		return
+	}
+	interface2 := ""
+	if dualPort {
+		var oc OutputConfigRequest
+		json.Unmarshal([]byte(task.OutputConfig), &oc)
+		interface2 = oc.Interface2
+	}
+	writer, writer2, ok := h.buildBatchWriters(c, task.ID, task.OutputType, iface, pcapFile, dualPort, interface2)
+	if !ok {
+		return
+	}
+	// 上一轮的 writer 必须先收回，否则两次运行同时往同一个 pcap 写。放在新
+	// writer 建好之后：新 writer 建失败时旧产物仍在原 writer 手里，不被关掉。
+	h.engine.UnregisterOutputWriter(task.ID)
+	h.engine.UnregisterDualWriter(task.ID)
+	// 引擎里可能还留着上一轮（stop 后才重跑）或刚结束但完成回调还没走完的
+	// 条目：先取消，否则 SubmitTask 会撞 "task already exists"。
+	// 同 Stop：任务级流控桶与 flow 计数也属于上一轮，不清会沿用到新一轮。
+	h.engine.CancelTask(task.ID)
+	h.engine.CleanupTaskFlowControl(task.ID)
+
+	if dualPort {
+		h.engine.RegisterDualWriter(task.ID, writer, writer2)
+	} else {
+		h.engine.RegisterOutputWriter(task.ID, writer)
+	}
+
+	var batch core.BatchSpec
+	if err := json.Unmarshal([]byte(task.BatchConfig), &batch); err != nil {
+		h.releaseBatchWriters(task.ID, dualPort)
+		BadRequest(c, "corrupt batch_config in task record: "+err.Error())
+		return
+	}
+	// MTU 与建单同序：任务记录已在 running 之前的落库之后不做，这里先做——
+	// 失败时任务行仍是旧终态（completed/stopped），不改写。
+	if _, err := h.ensureTaskMTU(task, interface2); err != nil {
+		h.releaseBatchWriters(task.ID, dualPort)
+		BadRequest(c, err.Error())
+		return
+	}
+	if err := h.engine.SubmitTask(core.Task{
+		ID:         task.ID,
+		Name:       task.Name,
+		UserID:     userID,
+		Protocol:   "batch",
+		Batch:      &batch,
+		OutputMode: batchOutputMode(task.OutputType),
+		Interface:  iface,
+		Interface2: interface2,
+		PcapFile:   pcapFile,
+	}); err != nil {
+		h.releaseBatchWriters(task.ID, dualPort)
+		BadRequest(c, err.Error())
+		return
+	}
+	now := currentTime()
+	// 只写本路径拥有的列：整行 Save 会把上一轮落库的实发统计写回旧值。
+	res := h.db.Model(&storage.TaskModel{}).Where("id = ?", task.ID).
+		Updates(map[string]interface{}{
+			"status":        "running",
+			"progress":      0,
+			"error_message": "",
+			"started_at":    &now,
+			"completed_at":  nil,
+		})
+	if res.Error != nil {
+		InternalError(c, "failed to mark task running: "+res.Error.Error())
+		return
+	}
+	Success(c, map[string]string{"id": task.ID, "status": "running"})
+}
+
 func (h *TaskHandler) releaseBatchWriters(taskID string, dualPort bool) {
 	if dualPort {
 		h.engine.UnregisterDualWriter(taskID)
@@ -1568,11 +1727,20 @@ func (h *TaskHandler) Start(c *gin.Context) {
 	// no longer has it (the task finished or failed while the client was
 	// disconnected / polling timed out, or the server restarted), the DB
 	// record is stale. Instead of rejecting the start forever, reconcile the
-	// DB status and fall through to the restart path below. Batch tasks are
-	// always treated as already-running: they are auto-started on creation
-	// and cannot be restarted (rejected below).
+	// DB status and fall through to the restart path below.
+	//
+	// batch 任务不一律当"在跑"：create_batch 建单后到 SubmitTask 之间、
+	// 以及进程重启后，行是 running 但引擎里没有它——那正是要能重跑的情形。
+	// batch 的引擎任务 id 就是 task.ID（单条，无 strategy 后缀）。
 	if task.Status == "running" || task.Status == "starting" {
-		if task.BatchConfig != "" || engineTaskStillRunning(h, &task) {
+		stillRunning := false
+		if task.BatchConfig != "" {
+			_, err := h.engine.GetTaskStatus(task.ID)
+			stillRunning = err == nil
+		} else {
+			stillRunning = engineTaskStillRunning(h, &task)
+		}
+		if stillRunning {
 			BadRequest(c, "task is already running")
 			return
 		}
@@ -1613,19 +1781,21 @@ func (h *TaskHandler) Start(c *gin.Context) {
 		h.maybeAutoRegisterPcapAsync(&task)
 	}
 
-	// Batch tasks are auto-started on creation and use BatchConfig instead of
-	// StrategyIDs. Re-starting them is not supported — the engine task ID format
-	// differs (plain taskID vs {taskID}-{strategyID}) and the batch spec is not
-	// re-runnable. Return a clear error instead of failing later with the
-	// misleading "corrupt strategy_ids" message.
+	// Batch tasks use BatchConfig instead of StrategyIDs, and their engine task
+	// id is the plain task ID (no strategy suffix) — the StrategyIDs path below
+	// would fail on the empty list. Route them to restartBatchTask instead.
 	//
 	// 位置在状态改写之前、且不写库：拒绝路径必须只读。此前这段在
 	// Update("status","starting") / Progress=0 / ErrorMessage="" 之后，于是
 	// 对一条**已经跑完**的 batch 任务调 start，会把 completed+progress=100
 	// 改成 error+progress=0——流量明明发出去了，记录却判失败（客户端
 	// 2026-11-23 报告问题 1）。
+	// 批量任务（StrategyIDs 为空、BatchConfig 非空）与普通任务一样可以重新
+	// 启动：create_batch 创建即跑，跑完/停掉后要再跑一次就是调 start。此前的
+	// 硬拒绝把"重跑"堵死了，与 create_batch 的幂等语义（同配置已在跑就返回
+	// 原任务）配合后，start 是唯一的重跑入口。
 	if task.StrategyIDs == "" && task.BatchConfig != "" {
-		BadRequest(c, "batch tasks are auto-started on creation and cannot be restarted")
+		h.restartBatchTask(c, &task, userID)
 		return
 	}
 

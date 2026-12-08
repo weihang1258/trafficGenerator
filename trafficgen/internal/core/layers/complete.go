@@ -414,6 +414,18 @@ func (r *Registry) validateChain(chain []Layer) error {
 		}
 	}
 
+	// ---- VLAN 栈上限：最多两层（802.1Q + 802.1ad QinQ）。第三层在线上
+	// 无法表达（builder 只写两层 tag），必须显式拒绝而不是静默丢弃。
+	vlanLayers := 0
+	for _, l := range chain {
+		if l.Name == "vlan" {
+			vlanLayers++
+		}
+	}
+	if vlanLayers > 2 {
+		return errf("layers: at most 2 vlan layers are supported (802.1Q + QinQ 802.1ad), got %d", vlanLayers)
+	}
+
 	// ---- 第二遍：唯一性（V2 终结层、V3 传输层）----
 	// V2 例外：schema.TransformEvents=true 的层（http）在变换器位置不充当终结层
 	// ——http_flv 链 [ip→tcp→http→http_flv] 中 http 在倒数第二层（非末层）是
