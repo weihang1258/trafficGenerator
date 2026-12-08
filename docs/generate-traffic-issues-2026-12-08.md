@@ -162,3 +162,22 @@
 **新增用例**：`mac_default_test.go`（eth 层缺 MAC 补默认 / 显式值不被顶）、
 `vlan_qinq_test.go`（QinQ 线上字节 + 单 vlan 不变）、`sctp_handshake_toggle_test.go`、
 `task_name_alias_test.go`、create_batch 幂等/重跑用例（`task_batch_test.go`）。
+
+---
+
+## 发布与部署（v1.6.0，2026-12-08）
+
+- commit `347568a8`，tag `v1.6.0`（已 push 到 origin/main）。
+- 产物：`/home/weihang/bin/releases/tg-server-v1.6.0`，sha256
+  `de9b63f37e616673993e94f369cd52909b0f60297a414a565893d6f8e2d7d4da`
+  （ldflags 固定 commit/date，可复现）。
+- 本服务器生产服务 `trafficgen.service` 已换到该二进制（旧版备份
+  `/opt/trafficgen/bin/trafficgen.bak-v1.5.0-20261208`），`/health` healthy，
+  `-version` 报 v1.6.0 (commit=347568a8)。
+- 部署前用独立端口 18199 + 临时库做了端到端冒烟：create_batch 建单即跑、
+  同配置换名重复提交命中同一条、start 重跑再跑一轮到 completed、running
+  期间 start 被 400 拒绝、stop 正常。
+- 开发实例（/home/weihang/bin/tg-server，8080/8081，以 root 跑在该仓库外
+  `/tmp/tg-sv-p5`，其启动用的 config.yaml 已不在盘上）**未重启**——重启它
+  需要原配置文件，脚本按设计拒绝在配置缺失时启动。如需一并更新，先补回该
+  配置再跑 `trafficgen/scripts/dev-deploy.sh`。
