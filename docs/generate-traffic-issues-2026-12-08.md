@@ -213,3 +213,32 @@
 
 发布：v1.6.1，commit `dfeb767b`，sha256 `ec8a6b91…`；生产 trafficgen.service 与
 开发实例（8080/8081）均已切换，`/health` healthy。
+
+## 问题 5 定位结论（2026-12-08 晚，v1.6.2）
+
+**定性：程序问题（解析/布局层），不是出包问题。**
+
+根因：`pcapparser.ExtractOffsetLayout` 里 `L2Start = 0`，而 `DstMAC =
+L2Start + 0`（`internal/pcapparser/offset.go:79-82`）。也就是说**目的 MAC
+的偏移永远是 0**，既不是真实位置，也没有被重新编号成"缺失 = -1"（结构体里
+其它字段都初始化成 -1，只有它落在合法的 0 上）。客户端看到的 `dst_mac: 0`
+就是这个 0，`src_mac: 6`、`vlan_tco: 14`、`l3_start: 14/18` 都正常。
+
+影响面（实测确认）：
+1. 出包正确——不写 eth 的单播帧首包 `dst=02:00:00:00:00:02`，显式 eth 也按配置落线。
+   所以生成侧没有缺陷。
+2. 重写器踩坑：`dst_mac` 重写规则读到 0 会当有效偏移，去改写帧头前 6 字节。
+
+处置：在重写器消费侧把 `dst_mac == 0` 视为缺失（`internal/replay/rule.go`
+`genFieldPatches`），并加回归测试 `TestGenFieldPatches_DstMACZeroOffsetRejected`。
+没有改发布出去的 0——那要动存储里的历史 JSON 和一堆结构相等断言，风险大于
+收益；消费侧一处守卫更小。
+
+未一并修的同类项（记录待办）：
+- `l3_start` / `l4_start` 的 0 同样与"缺失"不可区分，但以太网帧至少 14 字节头，
+  0 在现实中不会出现；目前只有 `l3<0` 守卫。
+- 视图层如果想让客户端看到"真实偏移"，应在 pcapparser 侧把 DstMAC 记成
+  `-1`（无关 eth 的协议）或别用 0 起点表达——属于更动的设计，单独排期。
+
+发布：v1.6.2，commit `6927e33f`，sha256 `a74683ac…`；生产 trafficgen.service 与
+开发实例均已切换，`/health` healthy。
