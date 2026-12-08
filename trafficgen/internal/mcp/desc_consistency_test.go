@@ -4,6 +4,7 @@ import (
 	"context"
 	"reflect"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/trafficgen/trafficgen/internal/core"
@@ -86,4 +87,41 @@ func newEngineWithProtocols(t *testing.T, names ...string) *core.Engine {
 		e.RegisterPlanner(&stubNamedPlanner{name: n})
 	}
 	return e
+}
+
+// 客户端 9 条清单里"描述没说清"的几条（2026-12-08 复测问题 3/4/6/7/8）：
+// 描述是唯一能纠正模型行为的东西，必须逐条钉住关键字，否则改动一两句
+// 就会把解释又丢掉。这里断言的是"描述里有没有这层意思"，不是措辞。
+func TestClientFacingDescriptionsCoverKnownTraps(t *testing.T) {
+	// 问题 3：batch 载荷必须有 classes 键，直接传列表被拒。
+	batchTag, _ := reflect.TypeOf(manageTasksInput{}).FieldByName("Batch")
+	if !strings.Contains(batchTag.Tag.Get("jsonschema"), "classes") {
+		t.Errorf("Batch 描述没点明 classes 键（客户端问题 3）")
+	}
+
+	// 问题 4：list_packets 的 flow_id 必填。
+	if !strings.Contains(pcapToolDescription, "flow_id is REQUIRED") {
+		t.Errorf("pcap 描述没点明 list_packets 需要 flow_id（客户端问题 4）")
+	}
+
+	// 问题 6/8：QinQ 写法（两个 vlan 层、外层 S-Tag）与 sctp handshake。
+	// 这些规则不在任何单层的字段表里，只能写在 query_layers 描述。
+	desc := queryLayersDescription()
+	// "vlan adds its eth automatically" 曾是错的（真机复测：只写 vlan 报
+	// eth must be in the outermost run），所以这里同时钉住反例不存在。
+	for _, want := range []string{"QinQ", "0x88A8", "third vlan layer is rejected", "handshake",
+		"{eth:{}},{vlan:{id:100}}"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("query_layers 描述缺 %q（客户端问题 6/8）", want)
+		}
+	}
+
+	if strings.Contains(desc, "automatically when omitted") {
+		t.Errorf("query_layers 描述仍在说 vlan 会自动补 eth——真机复测证明不会")
+	}
+
+	// 问题 7：VLAN 不参与分桶。
+	if !strings.Contains(pcapToolDescription, "do NOT split flows") {
+		t.Errorf("pcap 描述没说明 VLAN 不参与 flow 分桶（客户端问题 7）")
+	}
 }

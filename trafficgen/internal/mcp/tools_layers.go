@@ -120,14 +120,22 @@ func (s *Server) registerLayerTools() {
 	mcp.AddTool(s.mcpServer,
 		&mcp.Tool{
 			Name: "flowb_query_layers",
-			Description: "Query the layer-chain layer registry + verified examples. " +
-				"action=schema (default): list every layer with category, dependencies, and configurable fields with defaults; pass 'layer' for one layer's full field table. schema tells you what fields EXIST and their types/ranges/depends_on, but it carries no example values and no cross-field mutual-exclusion rules. " +
-				"action=examples: verified per-protocol layer-chain configs (from the tested case corpus) — pass 'protocol' (e.g. modbus) to get copy-paste-ready configs; ALWAYS fetch examples for the target protocol before composing a new task config. The two actions are complementary, in this order: examples to copy a working shape, then schema to look up a field's type/range/default or a layer's depends_on/optional_on. " +
-				"Live view of the same registry dumped to schemas/v1/generated/layers.generated.json." + autoExportNote,
+			Description: queryLayersDescription(),
 			OutputSchema: manageOutputSchema(),
 		},
 		s.handleQueryLayers,
 	)
+}
+
+// queryLayersDescription 是 flowb_query_layers 的完整描述。单独成函数：
+// 层链的跨层规则（eth/vlan 顺序、QinQ、sctp handshake）不属于任何单层
+// 字段表，只能写在这里，测试也要单独断言它们没被改掉。
+func queryLayersDescription() string {
+	return "Query the layer-chain layer registry + verified examples. " +
+		"action=schema (default): list every layer with category, dependencies, and configurable fields with defaults; pass 'layer' for one layer's full field table. schema tells you what fields EXIST and their types/ranges/depends_on, but it carries no example values and no cross-field mutual-exclusion rules. " +
+		"action=examples: verified per-protocol layer-chain configs (from the tested case corpus) — pass 'protocol' (e.g. modbus) to get copy-paste-ready configs; ALWAYS fetch examples for the target protocol before composing a new task config. The two actions are complementary, in this order: examples to copy a working shape, then schema to look up a field's type/range/default or a layer's depends_on/optional_on. " +
+		"Chain rules that no single layer's field table shows: (1) eth is always the outermost layer and a vlan layer must sit directly behind it; write eth only when you need custom MACs — for a bare vlan chain start with [{eth:{}},{vlan:{id:100}},...] (a layers array that starts with vlan and has no eth is rejected: 'eth must be in the outermost run'). (2) eth MACs: leave src_mac/dst_mac unset to get the defaults (02:00:00:00:00:01 / 02:00:00:00:00:02); a protocol layer without eth (arp, dhcp, ssdp, isis) derives its own frame MACs. (3) QinQ = two vlan layers in a row where the FIRST is the outer S-Tag (TPID 0x88A8) and the SECOND is the inner C-Tag (0x8100), e.g. [{eth},{vlan:{id:100}},{vlan:{id:200}},{ip},...]; a third vlan layer is rejected. (4) sctp: handshake defaults to true; handshake=false skips INIT/INIT-ACK/COOKIE-ECHO/COOKIE-ACK and starts at DATA. " +
+		"Live view of the same registry dumped to schemas/v1/generated/layers.generated.json." + autoExportNote
 }
 
 // queryLayersPayload 是 handler 的纯逻辑核（无 Server 依赖，单测直调）。
