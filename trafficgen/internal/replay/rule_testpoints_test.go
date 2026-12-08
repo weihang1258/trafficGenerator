@@ -1234,3 +1234,28 @@ func TestEndpointPatch_PortTarget(t *testing.T) {
 		t.Errorf("error = %q, want substring 'not supported via IP path'", errStr)
 	}
 }
+
+// PCAP 解析出的布局里 DstMAC 恒为 0（L2Start 恒 0 + 0，从没被改成"缺失=-1"）。
+// dst_mac 重写规则曾把这个 0 当有效偏移，去改写帧头前 6 字节。客户端
+// 2026-12-08 复测问题 5 在 list_flows 的 OffsetLayout 里看到了这个 0。
+func TestGenFieldPatches_DstMACZeroOffsetRejected(t *testing.T) {
+	rule := RewriteRule{Kind: "field", Target: "dst_mac", Apply: "set",
+		Strategy: core.StrategyConfig{Strategy: "fixed", Value: "aa:bb:cc:dd:ee:ff"}}
+	layout := pcapparser.OffsetLayout{SrcMAC: 6, DstMAC: 0, L3Start: 14, L4Start: 34, SrcIP: 26, DstIP: 30}
+	if _, err := genFieldPatches(rule, layout); err == nil {
+		t.Fatal("dst_mac 偏移 0 必须当作缺失拒绝——否则会改写帧头 6 字节")
+	}
+	// 有真实偏移时仍工作。
+	withmacLayout := layout
+	withmacLayout.DstMAC = 6
+	patches, err := genFieldPatches(RewriteRule{Kind: "field", Target: "dst_mac", Apply: "set",
+		Strategy: core.StrategyConfig{Strategy: "fixed", Value: "aa:bb:cc:dd:ee:ff"}}, withmacLayout)
+	if err != nil || len(patches) != 1 || patches[0].Offset != 6 {
+		t.Fatalf("非零偏移应生成补丁: patches=%v err=%v", patches, err)
+	}
+	// 其它字段的 0 偏移不拦（L2 起点的 src_mac=6 不受影响）。
+	if _, err := genFieldPatches(RewriteRule{Kind: "field", Target: "src_mac", Apply: "set",
+		Strategy: core.StrategyConfig{Strategy: "fixed", Value: "aa:bb:cc:dd:ee:ff"}}, layout); err != nil {
+		t.Fatalf("src_mac 偏移 6 应正常: %v", err)
+	}
+}

@@ -427,7 +427,13 @@ func genFieldPatches(rule RewriteRule, layout pcapparser.OffsetLayout) ([]Patch,
 	if !ok {
 		return nil, fmt.Errorf("unsupported target %q", rule.Target)
 	}
-	if spec.offset < 0 {
+	// 偏移 0 既是"L2 起点"也是"该字段缺失"的哨兵，两者不可区分：
+	// pcapparser 里 L2Start 恒为 0，DstMAC = L2Start+0 也是 0，从没被
+	// 重新编号成"缺失 = -1"（客户端 2026-12-08 复测问题 5 就看到了这个 0）。
+	// 后果只落在重写器上：dst_mac 规则会把 0 当有效偏移，改写帧头 6 字节。
+	// dst_mac 恰恰是 L2 重写里最常配的字段，所以这段守卫留在消费侧——
+	// 改 publish 值要动存储里的历史 JSON 和所有结构相等断言，风险更大。
+	if spec.offset < 0 || (spec.offset == 0 && rule.Target == "dst_mac") {
 		return nil, fmt.Errorf("target %q absent in this flow's layout", rule.Target)
 	}
 	valStr, err := resolveStrategyValue(rule.Strategy)
