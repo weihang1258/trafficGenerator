@@ -185,3 +185,31 @@
   副本，清 `/tmp` 就丢。现已重建并按 2026-11-23 的生成命令还原（config.dev.yaml
   + port=8080 + MCP listen 0.0.0.0:8081），**改存 `/home/weihang/tg-dev-config.yaml`**，
   `dev-deploy.sh` 用 `DEV_CONFIG` 指过去。tmpfs 只放 pcap/日志/数据库。
+
+---
+
+## 客户端复测轮（2026-12-08 晚，v1.6.1）
+
+客户端复测 9 条：1、2 已修；3/4/5/6/7/8/9 仍有反馈。逐条对照真机（8081 实跑）：
+
+| # | 客户端结论 | 实测复核 | 处置 |
+|---|---|---|---|
+| 3 | 载荷必须包 classes | 属实，描述开头改成直给「最外层就是 classes（数组）键」 | 描述已改 |
+| 4 | list_packets 必须给 flow_id | 属实，描述早已写明（"flow_id is REQUIRED"） | 加测试钉住，无需再改 |
+| 5 | OffsetLayout 里 dst_mac: 0 | **描述/视图问题，非功能缺陷**：不写 eth 的单播帧实测目的 MAC = 02:00:00:00:00:02，默认值已生效；客户端看的是解析视图 | 无需改代码 |
+| 6 | eth/vlan 规则、QinQ 未说明 | QinQ 之前未写；另**上一版描述有一句错的**——「只写 vlan 会自动补 eth」，真机复测报 eth must be in the outermost run | 描述已改并纠错 |
+| 7 | VLAN 不参与分桶 | 属实（设计如此），list_flows 描述补明 | 描述已改 |
+| 8 | sctp 无 handshake | v1.6.0 已加字段，但没写进描述；真机实测 handshake=false 能建单跑完 | 描述已补 |
+| 9 | examples 与 schema 不同源 | 设计如此（schema 只给字段表），描述已说明分工 | 无需再改 |
+
+真机证据（8081）：
+- `[{eth:{}},{vlan:100},{vlan:200},{ip},{sctp:{handshake:false}}]` 建单即跑，completed，3 包。
+- 不写 eth 的单播：首帧 `dst=02:00:00:00:00:02 src=02:00:00:00:00:01`。
+- 只写 vlan 不给 eth：报 `eth must be in the outermost run`（说明 dep 不会自动补）。
+- 显式 eth：up 帧源 = 配置里的 dst_mac（链路径角色互换，既有语义）。
+
+新增 `TestClientFacingDescriptionsCoverKnownTraps`：逐条断言描述含这些关键字，
+并禁止「vlan 自动补 eth」的错误说法回潮。
+
+发布：v1.6.1，commit `dfeb767b`，sha256 `ec8a6b91…`；生产 trafficgen.service 与
+开发实例（8080/8081）均已切换，`/health` healthy。
