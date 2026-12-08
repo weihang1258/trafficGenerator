@@ -85,7 +85,7 @@ func applyLayerNote(v layerSchemaView, s layers.LayerSchema) layerSchemaView {
 			missing++
 		}
 	}
-	if missing > 0 {
+	if missing > 0 && s.Category == layers.CategoryTerminal {
 		v.FieldHints = append(v.FieldHints, fmt.Sprintf("该层 %d 个字段暂无逐字段说明，取值详见 action=examples&protocol=%s", missing, v.Name))
 	}
 	return v
@@ -106,14 +106,12 @@ var commonFieldNotes = map[string]string{
 	// ---- 地址与端口 ----
 	"src":         "源 IP（v4 或 v6）。",
 	"dst":         "目的 IP（v4 或 v6）。",
-	"src_ip":      "源 IP 地址。",
-	"dst_ip":      "目的 IP 地址。",
-	"src_port":    "源端口（0-65535）；层里 0 表示由上层/默认决定。",
+	"src_port":    "源端口（0-65535）；0/省略通常表示由引擎按流自动挑选。",
 	"dst_port":    "目的端口（0-65535）。",
 	"src_mac":     "本端 MAC（XX:XX:XX:XX:XX:XX）。",
 	"dst_mac":     "对端 MAC（XX:XX:XX:XX:XX:XX）。",
-	"priority":    "优先级（含义随层：vlan 为 802.1p 0-7）。",
-	"id":          "标识号（含义随层：vlan 为 VLAN ID 0-4095），取值见 examples。",
+	"priority":    "优先级（vlan 为 802.1p 0-7；isis/ospf 里是选路优先级，取值见 examples）。",
+	"id":          "标识号；vlan 层里就是 VLAN ID（0-4095），其它层含义见 examples。",
 	"ttl":         "TTL/跳数上限（v4 为 TTL，v6 为 Hop Limit）。",
 	"dscp":        "DSCP 差分服务码点（0-63）。",
 	"ecn":         "ECN 显式拥塞通知位（0-3）。",
@@ -140,7 +138,7 @@ var commonFieldNotes = map[string]string{
 	"headers":     "头部键值表。",
 
 	// ---- 通用开关/控制 ----
-	"session": "会话配置对象，见 examples。", "sessions": "会话列表/会话数（随协议：列表按序下发，整数表示并行会话个数）。",
+	"sessions":      "会话列表/会话数（随协议：列表按序下发，整数表示并行会话个数），见 examples。",
 	"profile":       "预置形态名（各协议的合法取值见 action=examples&protocol=<proto>）。",
 	"wire_profile":  "报文字节形态的预置名（抓包注入/畸形面），取值见 examples。",
 	"wire_fault":    "注入的报文缺陷（畸形/异常位），字符串、数组或对象；取值见 examples。",
@@ -197,7 +195,6 @@ var commonFieldNotes = map[string]string{
 	"response_code":    "响应码。",
 	"is_response":      "true = 生成响应方向；false/省略 = 请求方向。",
 	"flags":            "标志位集合（随协议）。",
-	"payload_len":      "载荷长度（字节）。",
 	"cookie":           "Cookie / 会话令牌。",
 	"command":          "单条命令。",
 	"options":          "可选参数对象。",
@@ -234,6 +231,11 @@ var layerFieldNotes = map[string]map[string]string{
 		"abort":  "false（缺省）= SHUTDOWN 三路优雅关闭；true = 直接 ABORT 突断。",
 		"chunks": "要发的数据块列表：{type, payload|file_source, sid, ssn, ppid, direction}，取值见 action=examples&protocol=sctp。",
 	},
+	// 下面这些层的同名字段语义与通用说法不同，必须按层写，否则会误导。
+	"isis": {"priority": "IS-IS 路由优先级（选路用，不是 802.1p）。"},
+	"ospf": {"priority": "OSPF 接口优先级（选举 DR/BDR 用，不是 802.1p）。"},
+	"tcp":  {"src_port": "TCP 源端口；0 = 引擎按流自动挑选。"},
+	"udp":  {"src_port": "UDP 源端口；0 = 引擎按流自动挑选。"},
 }
 
 // applyFieldNotes 把补充说明合进视图：registry 自己有 Description 的优先，

@@ -223,3 +223,32 @@ func TestSchemaStaysOneSharedStructure(t *testing.T) {
 		}
 	}
 }
+
+// applyFieldNotes 是"按字段名共享"的核心：通用说明先套上，层专属说明只对
+// 该层生效，registry 自带的说明永远优先。三者叠加顺序错了，模型看到的就会
+// 是别的层的含义（isis.priority 被说成 802.1p 就是这么回事）。
+func TestFieldNotePrecedence(t *testing.T) {
+	reg := layers.DefaultRegistry()
+	get := func(layer, field string) string {
+		s, ok := reg.Get(layer)
+		if !ok {
+			t.Fatalf("层 %q 未注册", layer)
+		}
+		return buildLayerSchemaView(s).Fields[field].Description
+	}
+	// 层专属说明赢通用说明。
+	if d := get("isis", "priority"); strings.HasPrefix(d, "优先级（含义随层") {
+		t.Errorf("isis.priority 用了 vlan 的说法: %q", d)
+	}
+	if d := get("vlan", "priority"); !strings.Contains(d, "802.1p") {
+		t.Errorf("vlan.priority 没拿到层专属说明: %q", d)
+	}
+	// registry 自带说明赢补充表：udp.mtu 有 registry 说明，不得被通用表覆盖。
+	if d := get("udp", "mtu"); strings.Contains(d, "用接口默认") {
+		t.Errorf("udp.mtu 被通用说明覆盖了 registry 说明: %q", d)
+	}
+	// 通用说明只填空字段：同一字段名在另一层无专属说明时拿到通用说明。
+	if d := get("h323", "src_port"); d == "" {
+		t.Errorf("h323.src_port 没拿到通用说明")
+	}
+}
