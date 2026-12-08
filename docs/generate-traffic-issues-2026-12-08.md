@@ -177,7 +177,11 @@
 - 部署前用独立端口 18199 + 临时库做了端到端冒烟：create_batch 建单即跑、
   同配置换名重复提交命中同一条、start 重跑再跑一轮到 completed、running
   期间 start 被 400 拒绝、stop 正常。
-- 开发实例（/home/weihang/bin/tg-server，8080/8081，以 root 跑在该仓库外
-  `/tmp/tg-sv-p5`，其启动用的 config.yaml 已不在盘上）**未重启**——重启它
-  需要原配置文件，脚本按设计拒绝在配置缺失时启动。如需一并更新，先补回该
-  配置再跑 `trafficgen/scripts/dev-deploy.sh`。
+- 开发实例（/home/weihang/bin/tg-server，8080/8081，root，cwd `/tmp/tg-sv-p5`）
+  也已升到 dev-f1d904fc（= v1.6.0 + 本条文档提交），`8080/metrics` 200、
+  `8081/mcp` initialize 正常，数据目录未动。
+- **配置问题复盘**：dev 配置原先写到 `/tmp/tg-sv-p5/configs/config.yaml`
+  ——tmpfs 上的临时文件，仓库又 gitignore 了 `configs/*.yaml`，没有任何持久
+  副本，清 `/tmp` 就丢。现已重建并按 2026-11-23 的生成命令还原（config.dev.yaml
+  + port=8080 + MCP listen 0.0.0.0:8081），**改存 `/home/weihang/tg-dev-config.yaml`**，
+  `dev-deploy.sh` 用 `DEV_CONFIG` 指过去。tmpfs 只放 pcap/日志/数据库。
