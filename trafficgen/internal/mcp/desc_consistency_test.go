@@ -183,7 +183,9 @@ func TestListPacketsErrorNamesAlternatives(t *testing.T) {
 func TestSchemaStaysOneSharedStructure(t *testing.T) {
 	reg := layers.DefaultRegistry()
 	// 1) 跨协议共享的字段名必须有说明（一份表覆盖所有层）。
-	shared := []string{"dst_port", "src_port", "file_source", "sessions", "wire_fault", "profile", "handshake"}
+	// 只钉「跨层同型同义」的名字；sessions/wire_fault/handshake 这类按层分叉的
+	// 归层专属说明，由 TestSharedNotesOnlyForTypeStableFields 管。
+	shared := []string{"dst_port", "src_port", "file_source", "profile", "username", "role"}
 	for _, name := range shared {
 		if strings.TrimSpace(commonFieldNotes[name]) == "" {
 			t.Errorf("共享字段 %q 没有说明（一份说明应覆盖所有层）", name)
@@ -250,5 +252,56 @@ func TestFieldNotePrecedence(t *testing.T) {
 	// 通用说明只填空字段：同一字段名在另一层无专属说明时拿到通用说明。
 	if d := get("h323", "src_port"); d == "" {
 		t.Errorf("h323.src_port 没拿到通用说明")
+	}
+}
+
+// 按字段名共享说明有个硬前提：这个名字在所有层里必须是同一个东西、同一个
+// 类型。注册表里恰恰不是——handshake 在 tcp/sctp 是 bool 缺省 true，在
+// wireguard 另有含义；concurrent 在 tcp 是 bool、在 hl7 是数量；sequence 在
+// icmp 是 uint16 序号、在 gre 是 bool。这类名字一旦进通用表，必然对某些层
+// 是错的，所以本测试按注册表的实际 type 核对：同名不同型 ⇒ 不许走通用说明。
+func TestSharedNotesOnlyForTypeStableFields(t *testing.T) {
+	reg := layers.DefaultRegistry()
+	typeOf := map[string]map[string]string{} // field -> layer -> type
+	for _, name := range reg.List() {
+		s, ok := reg.Get(name)
+		if !ok {
+			continue
+		}
+		for f, fd := range s.Fields {
+			if typeOf[f] == nil {
+				typeOf[f] = map[string]string{}
+			}
+			typeOf[f][name] = fd.Type
+		}
+	}
+	// 数值宽度不同不算分叉（uint8/uint16/int 对"端口/优先级"是同一个概念），
+	// 但跨到 string/bool/list/object 就是两种东西了。
+	kind := func(ty string) string {
+		switch ty {
+		case "int", "uint8", "uint16", "uint32", "uint64", "float", "uint", "int64":
+			return "number"
+		case "map":
+			return "object"
+		}
+		return ty
+	}
+	for f := range commonFieldNotes {
+		kinds := map[string]bool{}
+		for _, ty := range typeOf[f] {
+			kinds[kind(ty)] = true
+		}
+		if len(kinds) > 1 {
+			t.Errorf("字段 %q 在注册表里有多种类型族 %v，不能放进通用说明表", f, kinds)
+		}
+	}
+	// 反向：按层分叉的那几个字段必须有层专属说明。
+	for _, c := range []struct{ layer, field string }{
+		{"icmp", "sequence"}, {"gre", "sequence"}, {"tcp", "handshake"},
+		{"wireguard", "handshake"}, {"tcp", "concurrent"}, {"ip", "ttl"},
+	} {
+		if strings.TrimSpace(layerFieldNotes[c.layer][c.field]) == "" {
+			t.Errorf("%s.%s 类型/语义按层分叉，缺层专属说明", c.layer, c.field)
+		}
 	}
 }
