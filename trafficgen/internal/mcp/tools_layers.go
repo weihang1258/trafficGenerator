@@ -34,8 +34,16 @@ type layerFieldView struct {
 // structs emits the unquoted number forms ("1460", "1") that LLMs reliably
 // parse, while numbers would be ambiguous between ports and enums.
 type layerSchemaView struct {
-	Name        string                    `json:"name"`
-	Category    string                    `json:"category"`
+	Name     string `json:"name"`
+	Category string `json:"category"`
+	// Section 是层在链上的位置（l2/l3/l4/l7），模型据此判断"这个层能放哪"。
+	Section string `json:"section,omitempty"`
+	// FieldHints 指向解释本层字段语义的地方：proto = 用
+	// action=examples&protocol=<proto> 取该协议的真实配置（字段取值都在那里），
+	// common = 字段名是跨协议通用的，逐字段 description 已给出含义。
+	// 全表 1086 个字段名里 946 个只属于单个协议，逐字段写说明是 100 KB 级
+	// 的上下文开销，而模型真正需要的是"去哪看取值"。
+	FieldHints  []string                  `json:"field_hints,omitempty"`
 	DependsOn   []string                  `json:"depends_on,omitempty"`
 	TransportOn []string                  `json:"transport_on,omitempty"`
 	OptionalOn  []string                  `json:"optional_on,omitempty"`
@@ -44,48 +52,206 @@ type layerSchemaView struct {
 	Inner       []layerSchemaView         `json:"inner,omitempty"` // CategoryTunnel only
 }
 
-// layerFieldNotes 是 schema 视图里字段级说明的补充表：[层][字段] -> 一行说明。
+// layerSectionOf maps a registry category to the chain position a newcomer
+// thinks in. It is the one thing the schema could not say before: whether a
+// layer may sit at the head of the chain, after ip, or as the last one.
+func layerSectionOf(cat layers.LayerCategory) string {
+	switch cat {
+	case layers.CategoryL2:
+		return "l2"
+	case layers.CategoryNetwork:
+		return "l3"
+	case layers.CategoryTransport:
+		return "l4"
+	}
+	return "l7"
+}
+
+// applyLayerNote 给层视图补 section 与 field_hints。字段级说明走
+// commonFieldNotes / layerFieldNotes（按名字共享），协议私有字段一律指向
+// examples——不给每个协议写一段说明，那是把上下文开销换个地方付。
+func applyLayerNote(v layerSchemaView, s layers.LayerSchema) layerSchemaView {
+	v.Section = layerSectionOf(s.Category)
+	if s.Category == layers.CategoryTerminal || s.Category == layers.CategoryTunnel {
+		v.FieldHints = append(v.FieldHints, "proto: action=examples&protocol="+v.Name)
+	} else {
+		v.FieldHints = append(v.FieldHints, "common: 字段含义见各字段 description")
+	}
+	// 协议字段里仍有空说明时，显式指出去哪看——比留空更有用，也不会把
+	// 每个协议的取值表塞进 schema。
+	missing := 0
+	for _, f := range v.Fields {
+		if f.Description == "" {
+			missing++
+		}
+	}
+	if missing > 0 {
+		v.FieldHints = append(v.FieldHints, fmt.Sprintf("该层 %d 个字段暂无逐字段说明，取值详见 action=examples&protocol=%s", missing, v.Name))
+	}
+	return v
+}
+
+// commonFieldNotes 是「同名即同义」的字段说明表，按字段名命中，所有层共享。
 //
-// 为什么单独一张表：registry 的 Description 是编译期常量的 1554 个字段里只写了
-// 69 条，逐条回填意味着改 108 个注册块；而客户端真正要的只有三类——MAC 的默认
-// 值与何时生效、VLAN 的叠加语义、协议开关的缺省。这里集中写，缺省查询时合并
-// 进视图，注册表本身不动。新字段有"容易踩"的语义时往这里加一行即可。
+// 为什么按字段名而不是按层：注册表里 108 个层共 1581 个字段位，其中大量沿用
+// 同一套名字（dst_port / file_source / sessions / wire_fault / profile …）。
+// 一份通用结构才是 schema 该有的形态——模型只读一次就知道每个键什么意思，
+// 不需要按协议各读一份（客户端 2026-12-08 明确否掉了「每协议一份 schema」）。
+// 补一条说明覆盖的是所有层的同名字段，不是某一个协议。
+//
+// 判定规则：注册表自己写了 Description 的优先，这里只填空的；字段在本表里
+// 有多种含义时（例如 profile 在不同协议里指不同的预置形）写「各协议的具体
+// 取值见 action=examples&protocol=<proto>」，不逐协议展开。
+var commonFieldNotes = map[string]string{
+	// ---- 地址与端口 ----
+	"src":         "源 IP（v4 或 v6）。",
+	"dst":         "目的 IP（v4 或 v6）。",
+	"src_ip":      "源 IP 地址。",
+	"dst_ip":      "目的 IP 地址。",
+	"src_port":    "源端口（0-65535）；层里 0 表示由上层/默认决定。",
+	"dst_port":    "目的端口（0-65535）。",
+	"src_mac":     "本端 MAC（XX:XX:XX:XX:XX:XX）。",
+	"dst_mac":     "对端 MAC（XX:XX:XX:XX:XX:XX）。",
+	"priority":    "优先级（含义随层：vlan 为 802.1p 0-7）。",
+	"id":          "标识号（含义随层：vlan 为 VLAN ID 0-4095），取值见 examples。",
+	"ttl":         "TTL/跳数上限（v4 为 TTL，v6 为 Hop Limit）。",
+	"dscp":        "DSCP 差分服务码点（0-63）。",
+	"ecn":         "ECN 显式拥塞通知位（0-3）。",
+	"frag_offset": "IP 分片偏移（0-65535，单位 8 字节）。",
+	"hop_by_hop":  "IPv6 Hop-by-Hop 扩展头选项列表：[{type,value}]。",
+
+	// ---- 传输层 ----
+	"handshake":   "是否发握手（TCP 三次 / SCTP 四次）；缺省 true。false 时直接从数据开始。",
+	"termination": "是否发关闭流程；缺省 true。false 时数据发完即止。",
+	"mss":         "TCP 最大报文段长度（536-65535）。",
+	"window_size": "TCP 接收窗口大小。",
+	"initial_seq": "初始序列号；0 = 自动随机。",
+	"rst":         "结束前是否发 RST；false 走正常 FIN/ACK 关闭。",
+	"retransmit":  "重传设置（次数/间隔），见 examples。",
+	"concurrent":  "并发会话数；0/省略 = 单会话。",
+	"mtu":         "最大传输单元；0 = 用接口默认。",
+	"payload":     "载荷：字符串直传，或 {file_source} 从文件读。",
+
+	// ---- 载荷与文件 ----
+	"file_source": "从服务器本地文件读取载荷（绝对路径），优先于内联载荷；文件不存在则回退内联。",
+	"data":        "数据内容：字符串或字节数组。",
+	"body":        "报文正文（字符串）。",
+	"body_b64":    "报文正文（base64 编码的二进制）。",
+	"headers":     "头部键值表。",
+
+	// ---- 通用开关/控制 ----
+	"session": "会话配置对象，见 examples。", "sessions": "会话列表/会话数（随协议：列表按序下发，整数表示并行会话个数）。",
+	"profile":       "预置形态名（各协议的合法取值见 action=examples&protocol=<proto>）。",
+	"wire_profile":  "报文字节形态的预置名（抓包注入/畸形面），取值见 examples。",
+	"wire_fault":    "注入的报文缺陷（畸形/异常位），字符串、数组或对象；取值见 examples。",
+	"version":       "协议/报文版本号（含义随层，如 http 为 HTTP 版本）。",
+	"events":        "事件序列：按序下发的报文/动作列表，见 examples。",
+	"transport":     "传输层选择（tcp/udp）或传输参数，见 examples。",
+	"scenario":      "场景名：预置的消息序列（握手/业务流程），取值见 examples。",
+	"direction":     "方向：c2s（客户端到服务端）/ s2c / up / down。",
+	"mode":          "模式选择，取值见 examples。",
+	"method":        "请求方法，如 GET/POST（HTTP 系）。",
+	"uri":           "请求路径，如 /。",
+	"checksum_mode": "校验和模式：original=保留原值，recompute=按内容重算。",
+	"username":      "用户名。",
+	"password":      "口令/密码。",
+	"auth":          "认证参数对象，见 examples。",
+	"role":          "角色：client / server / relay 等，取值见 examples。",
+	"connections":   "连接数/连接列表。",
+	"commands":      "命令列表：按序执行的动作，项键集见 examples。",
+	"messages":      "消息列表：按序下发的报文，项键集见 examples。",
+	"rounds":        "轮数/重复次数。",
+	"count":         "数量。",
+	"banner":        "欢迎横幅文本（如 FTP/SMTP 的 220 行）。",
+	// ---- DNS / HTTP（最常用，字段按本层语义写） ----
+	"query_type":                 "查询类型：A/AAAA/CNAME/MX/TXT/NS/SOA 等（大写协议名）。",
+	"name":                       "查询域名（如 a.com），DNS 问题段的 QNAME。",
+	"query_only":                 "true = 只发查询不发响应。",
+	"questions":                  "问题段列表；省略 = 由 name/query_type 生成一条。",
+	"answers":                    "应答段列表（记录类型+值）；响应方向才有意义。",
+	"authority":                  "权威段列表。",
+	"response_ip":                "响应里应答记录的 A/AAAA 地址（省略 = 与请求目标一致）。",
+	"txid":                       "事务 ID；0 或缺省 = 每包随机。",
+	"edns0_enabled":              "是否带 EDNS0 OPT 记录。",
+	"dnssec_ok":                  "EDNS0 的 DO 位（请求 DNSSEC 记录）。",
+	"udp_payload_size":           "EDNS0 声明的 UDP 载荷大小（字节）。",
+	"response_headers":           "响应头键值表。",
+	"response_status_code":       "响应状态码（默认 200）。",
+	"response_status_text":       "响应状态短句（如 OK）；省略按状态码推导。",
+	"request_headers":            "请求头键值表。",
+	"chunk_size":                 "分块传输的块大小；0 = 不分块。",
+	"pipelined":                  "true = 在同一连接里连发多个请求（流水线）。",
+	"request_content_encoding":   "请求体编码（如 gzip），省略 = 不编码。",
+	"request_transfer_encoding":  "请求体传输编码（如 chunked）。",
+	"response_content_encoding":  "响应体编码。",
+	"response_transfer_encoding": "响应体传输编码。",
+	"response_body":              "响应正文（字符串）。",
+	"response_body_b64":          "响应正文（base64 编码的二进制）。",
+	"pattern":                    "载荷模板串（如 icmp 的填充字节模式）。",
+	"type":                       "类型字段（随协议：icmp 为消息类型）。",
+
+	"sequence":         "序号。",
+	"identifier":       "标识符（随协议：ICMP ID / 报文 ID）。",
+	"code":             "响应码/错误码。",
+	"error_code":       "错误码。",
+	"response_code":    "响应码。",
+	"is_response":      "true = 生成响应方向；false/省略 = 请求方向。",
+	"flags":            "标志位集合（随协议）。",
+	"payload_len":      "载荷长度（字节）。",
+	"cookie":           "Cookie / 会话令牌。",
+	"command":          "单条命令。",
+	"options":          "可选参数对象。",
+	"timeout":          "等待超时（秒）。",
+	"heartbeat":        "心跳配置（间隔/次数），见 examples。",
+	"heartbeat_count":  "心跳个数。",
+	"keep_alive":       "是否保持长连接；true = 不主动关闭。",
+	"inner":            "内层封装配置。",
+	"inner_payload":    "内层载荷内容。",
+	"inner_proto":      "内层协议名。",
+	"media":            "媒体信息（随协议）。",
+	"frames":           "帧列表。",
+	"datagrams":        "数据报列表。",
+	"transactions":     "事务数/事务列表。",
+	"dialog":           "对话配置。",
+	"client_name":      "客户端名称/标识。",
+	"protocol_version": "协议版本串。",
+	"frame_max":        "最大帧尺寸。",
+}
+
+// layerFieldNotes 只放「同一字段名在不同层含义确实不同、必须按层区分」的
+// 少数条目（MAC 的方向语义、vlan 的叠加语义）。层名 + 字段名双边命中，
+// 优先于 commonFieldNotes。
 var layerFieldNotes = map[string]map[string]string{
 	"eth": {
-		"src_mac": "本端 MAC。留空 = 02:00:00:00:00:01。链路径里 eth 的 src_mac 是帧源方向（down 帧用的是 dst_mac）。",
-		"dst_mac": "对端 MAC。留空 = 02:00:00:00:00:02；单播目标必须可路由，否则包发不出去。组播/广播目标优于默认值推导。",
+		"src_mac": "本端 MAC。留空 = 02:00:00:00:00:01。链路径里是帧的源方向（down 帧反过来用 dst_mac）。",
+		"dst_mac": "对端 MAC。留空 = 02:00:00:00:00:02；单播目标必须可路由，否则包发不出去。组播/广播目标优先按 IP 推导。",
 	},
 	"vlan": {
 		"id":       "VLAN ID（0-4095）。写了 id 就出标签；不写 = 不打标签。多个 vlan 层按链上顺序自外向内叠加：第 1 个是外层 S-Tag（TPID 0x88A8），第 2 个是内层 C-Tag（0x8100），最多两个，第三个会被拒绝。",
 		"priority": "802.1p 优先级（0-7），缺省 0；只作用于写在它那一层的标签。",
 	},
 	"sctp": {
-		"handshake":        "true（缺省）= 发 4 次关联握手（INIT/INIT-ACK/COOKIE-ECHO/COOKIE-ACK）；false = 跳过握手直接从 DATA 开始，关闭流程仍按 abort。",
-		"verification_tag": "DATA/SACK/SHUTDOWN 用的验证标签；缺省取服务端 initiate_tag。",
-		"initiate_tag":     "本端 INIT 里带的初始标签。",
-		"chunks":           "要发的块列表：{type: data|... , payload|file_source, sid, ssn, ppid, direction}。",
-		"heartbeats":       "握手与数据之间是否插 HEARTBEAT：{count, alt_path:{alt_src_ip,alt_dst_ip,alt_src_mac,alt_dst_mac}}。",
-		"abort":            "false（缺省）= SHUTDOWN 三路优雅关闭；true = 直接 ABORT 突断。",
-		"fragment_size":    "非 0 时把每个 DATA 的用户数据按此字节数分片（B/E 标志按 RFC 4960 §3.3.1）。",
-		"src_port":         "本端端口；0 = 由上层决定。",
-		"dst_port":         "对端端口。",
+		"abort":  "false（缺省）= SHUTDOWN 三路优雅关闭；true = 直接 ABORT 突断。",
+		"chunks": "要发的数据块列表：{type, payload|file_source, sid, ssn, ppid, direction}，取值见 action=examples&protocol=sctp。",
 	},
 }
 
 // applyFieldNotes 把补充说明合进视图：registry 自己有 Description 的优先，
-// 没有的才用补充表，避免两处说法打架。
+// 层专属表（layerFieldNotes）优先于通用表（commonFieldNotes），两者都只填空。
 func applyFieldNotes(v layerSchemaView) layerSchemaView {
-	notes, ok := layerFieldNotes[v.Name]
-	if !ok {
-		return v
-	}
-	for name, note := range notes {
-		f, has := v.Fields[name]
-		if !has || f.Description != "" {
+	for name, f := range v.Fields {
+		if f.Description != "" {
 			continue
 		}
-		f.Description = note
-		v.Fields[name] = f
+		if note, ok := layerFieldNotes[v.Name][name]; ok {
+			f.Description = note
+			v.Fields[name] = f
+			continue
+		}
+		if note, ok := commonFieldNotes[name]; ok {
+			f.Description = note
+			v.Fields[name] = f
+		}
 	}
 	return v
 }
@@ -101,6 +267,7 @@ func buildLayerSchemaView(s layers.LayerSchema) layerSchemaView {
 		OptionalOn:  append([]string(nil), s.OptionalOn...),
 		Fields:      make(map[string]layerFieldView, len(s.Fields)),
 	}
+	v = applyLayerNote(v, s)
 	for _, c := range s.Constraints {
 		v.Constraints = append(v.Constraints, string(c))
 	}
@@ -143,9 +310,9 @@ func buildLayerSchemaViews(reg *layers.Registry) []layerSchemaView {
 
 type queryLayersInput struct {
 	Description string `json:"description" jsonschema:"必填。一句话说明本次调用的目的（将展示给最终用户），不超过 50 字。每次调用必须填写此字段。"`
-	Action string `json:"action,omitempty" jsonschema:"operation: schema (default; layer registry) | examples (verified per-protocol configs an LLM can copy verbatim)"`
-	Layer  string `json:"layer,omitempty" jsonschema:"schema action: layer name to look up (e.g. ip/tcp/http). Empty = list all registered layers."`
-	Proto  string `json:"protocol,omitempty" jsonschema:"examples action: protocol name (e.g. modbus/http/dns). Empty = all protocols."`
+	Action      string `json:"action,omitempty" jsonschema:"operation: schema (default; layer registry) | examples (verified per-protocol configs an LLM can copy verbatim)"`
+	Layer       string `json:"layer,omitempty" jsonschema:"schema action: layer name to look up (e.g. ip/tcp/http). Empty = list all registered layers."`
+	Proto       string `json:"protocol,omitempty" jsonschema:"examples action: protocol name (e.g. modbus/http/dns). Empty = all protocols."`
 }
 
 type queryLayersOutput struct {
@@ -165,8 +332,8 @@ type configEnvelopeDoc struct {
 func (s *Server) registerLayerTools() {
 	mcp.AddTool(s.mcpServer,
 		&mcp.Tool{
-			Name: "flowb_query_layers",
-			Description: queryLayersDescription(),
+			Name:         "flowb_query_layers",
+			Description:  queryLayersDescription(),
 			OutputSchema: manageOutputSchema(),
 		},
 		s.handleQueryLayers,

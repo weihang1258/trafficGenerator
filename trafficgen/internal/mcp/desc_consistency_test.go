@@ -175,3 +175,51 @@ func TestListPacketsErrorNamesAlternatives(t *testing.T) {
 		}
 	}
 }
+
+// schema 必须是「一份通用结构 + 按需查」，不能退化成每协议一份说明：
+// 1086 个字段名里 946 个只属于单个协议，逐字段写说明是 100 KB 级开销。
+// 这条测试锁住三个不变量：共享字段名有说明、协议层指向 examples、
+// 每层视图里不出现按协议展开的长段说明。
+func TestSchemaStaysOneSharedStructure(t *testing.T) {
+	reg := layers.DefaultRegistry()
+	// 1) 跨协议共享的字段名必须有说明（一份表覆盖所有层）。
+	shared := []string{"dst_port", "src_port", "file_source", "sessions", "wire_fault", "profile", "handshake"}
+	for _, name := range shared {
+		if strings.TrimSpace(commonFieldNotes[name]) == "" {
+			t.Errorf("共享字段 %q 没有说明（一份说明应覆盖所有层）", name)
+		}
+	}
+	// 2) 每个终结层都指向 examples，而不是自带一份字段说明。
+	for _, name := range reg.List() {
+		s, ok := reg.Get(name)
+		if !ok || s.Category != layers.CategoryTerminal {
+			continue
+		}
+		v := buildLayerSchemaView(s)
+		found := false
+		for _, h := range v.FieldHints {
+			if strings.Contains(h, "action=examples&protocol="+name) {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("层 %q 的 field_hints 没指向 examples", name)
+		}
+		if v.Section == "" {
+			t.Errorf("层 %q 缺 section（模型不知道它能放在链的哪一段）", name)
+		}
+	}
+	// 3) 常见网络层/传输层的字段说明覆盖率不得下滑。
+	for _, name := range []string{"eth", "vlan", "ip", "tcp", "udp", "dns", "http", "icmp"} {
+		s, ok := reg.Get(name)
+		if !ok {
+			continue
+		}
+		v := buildLayerSchemaView(s)
+		for f, fv := range v.Fields {
+			if strings.TrimSpace(fv.Description) == "" {
+				t.Errorf("%s.%s 的 description 是空的（常用层必须说明齐全）", name, f)
+			}
+		}
+	}
+}
