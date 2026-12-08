@@ -242,3 +242,23 @@ L2Start + 0`（`internal/pcapparser/offset.go:79-82`）。也就是说**目的 M
 
 发布：v1.6.2，commit `6927e33f`，sha256 `a74683ac…`；生产 trafficgen.service 与
 开发实例均已切换，`/health` healthy。
+
+## 第二轮复测（2026-12-08，v1.6.3）
+
+客户端 6 条里 3 条已确认修复（task_name/name、create_batch 自动启动、sctp handshake），
+剩下 6 条逐条分析：
+
+| # | 客户端说 | 我的判断 | 处置 |
+|---|---|---|---|
+| ① classes 骨架 | 描述没给完整可复制 JSON | **描述问题**，属实：只写了“最外层是 classes”，没给骨架 | v1.6.1 已改成直给；本轮**实测骨架仍可复制**（描述里带示例） |
+| ② list_packets 缺 flow_id | 报错没说怎么办 | **描述问题 + 程序提示问题**：报错只有一句 flow_id is required | v1.6.3 改报错，直接给两条出路 |
+| ③ eth 的 MAC description 为空 | 属实 | **描述问题**：registry 里 1554 个字段只写了 69 条 Description | v1.6.3 用补充表覆盖 9 个关键字段 |
+| ④ vlan 无内外层字段、QtQ 无写法 | 属实 | **描述问题**：vlan 只有 id/priority 是设计如此（靠层顺序表达内外层），但没说 | v1.6.1 描述已写；v1.6.3 把说明补到 schema 字段上 |
+| ⑤ VLAN 不参与 FlowKey | 属实 | **设计如此**（按五元组分桶），描述未说 | v1.6.1 list_flows 描述已写 |
+| ⑥ schema 字段 description 大量为空 | 属实 | 同 ③ | v1.6.3 只补最常踩的 9 个；**1485/1554 仍为空，是遗留面** |
+
+**遗留面（明确记录，未做）**：registry 里 1485 个字段没有 Description。
+逐条补要改 108 个注册块并重新生成 layers.generated.json，属独立工作量；
+建议按协议分批补（先 tcp/udp/ip/dns/http 这批最常用的），不做一次性大改。
+
+发布：v1.6.3，commit `a0e6a94a`，sha256 `4c55ef46…`；生产与 8081 开发实例均已切换。
